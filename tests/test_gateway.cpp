@@ -1,0 +1,338 @@
+// Network gateway integration tests over loopback TCP + UDP (POSIX only).
+
+#include "helpers.h"
+#include "lob/net/Client.h"
+#include "lob/net/Gateway.h"
+
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <thread>
+
+using namespace lob;
+using namespace lob::net;
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int kTimeoutMs = 3000;
+
+// A gateway running on its own thread, publishing market data to a local
+// receiver.  Stats/engine may be inspected after stop().
+class Harness {
+public:
+    explicit Harness(GatewayConfig cfg = {}) {
+        cfg.md_address = "127.0.0.1";
+        cfg.md_port    = md.port();
+        cfg.expected_orders_per_book = 1024;
+        gw     = std::make_unique<Gateway>(cfg);
+        thread = std::thread([this] { gw->run(stop_flag); });
+    }
+    ~Harness() { stop(); }
+
+    void stop() {
+        if (thread.joinable()) {
+            stop_flag = true;
+            thread.join();
+        }
+    }
+    OrderEntryClient connect(OwnerId owner = 0) {
+        OrderEntryClient c("127.0.0.1", gw->port());
+        if (owner != 0) {
+            c.send(Logon{owner});
+            Report r;
+            if (!c.receive(r, kTimeoutMs) || !std::holds_alternative<LogonAck>(r))
+                throw std::runtime_error("no logon ack");
+        }
+        return c;
+    }
+    // Next market data message of type M (skipping others).
+    template <class M>
+    M nextMd() {
+        for (;;) {
+            while (!pending.empty()) {
+                const MdMessage m = pending.front();
+                pending.erase(pending.begin());
+                if (const auto* x = std::get_if<M>(&m)) return *x;
+            }
+            if (!md.receive(pending, kTimeoutMs)) throw std::runtime_error("no market data");
+        }
+    }
+
+    MarketDataReceiver       md;
+    std::unique_ptr<Gateway> gw;
+    std::atomic<bool>        stop_flag{false};
+    std::thread              thread;
+    std::vector<MdMessage>   pending;
+};
+
+template <class M>
+M expect(OrderEntryClient& c) {
+    Report r;
+    if (!c.receive(r, kTimeoutMs)) throw std::runtime_error("timed out waiting for a report");
+    if (const auto* m = std::get_if<M>(&r)) return *m;
+    throw std::runtime_error("unexpected report type (variant index " + std::to_string(r.index()) + ")");
+}
+
+bool quiet(OrderEntryClient& c, int ms = 100) {
+    Report r;
+    return !c.receive(r, ms);
+}
+
+NewOrder limit(std::uint64_t cl, Side side, Price px, Qty qty, TimeInForce tif = TimeInForce::GTC) {
+    NewOrder m;
+    m.cl_ord_id = cl;
+    m.symbol    = Symbol("AAPL");
+    m.side      = side;
+    m.ord_type  = OrdType::LIMIT;
+    m.tif       = tif;
+    m.price     = px;
+    m.qty       = qty;
+    return m;
+}
+
+NewOrder market(std::uint64_t cl, Side side, Qty qty) {
+    NewOrder m = limit(cl, side, 0, qty);
+    m.ord_type = OrdType::MARKET;
+    return m;
+}
+
+}  // namespace
+
+TEST(protocol_messages_round_trip) {
+    unsigned char buf[kMaxMessageSize];
+    NewOrder n = limit(42, Side::SELL, 15025, 300, TimeInForce::POST_ONLY);
+    n.stp         = StpMode::CANCEL_BOTH;
+    n.display_qty = 50;
+    ASSERT_EQ(encode(n, buf), NewOrder::kSize);
+    NewOrder back;
+    ASSERT_TRUE(decode(buf, NewOrder::kSize, back));
+    ASSERT_EQ(back.cl_ord_id, 42u);
+    ASSERT_EQ(back.symbol, Symbol("AAPL"));
+    ASSERT_EQ(back.tif, TimeInForce::POST_ONLY);
+    ASSERT_EQ(back.stp, StpMode::CANCEL_BOTH);
+    ASSERT_EQ(back.display_qty, 50u);
+    ASSERT_EQ(encode(Executed{}, buf), Executed::kSize);
+    ASSERT_EQ(encode(MdTob{}, buf), MdTob::kSize);
+    ASSERT_EQ(encode(Logon{}, buf), Logon::kSize);
+
+    encode(n, buf);
+    buf[kHeaderSize + 24] = 9;   // side out of range
+    ASSERT_FALSE(decode(buf, NewOrder::kSize, back));
+    MsgType     t{};
+    std::size_t sz = 0;
+    unsigned char bad[4] = {4, 0, 'Z', 0};
+    ASSERT_TRUE(peekFrame(bad, 4, t, sz) == Frame::BAD);
+    encode(Cancel{7}, buf);
+    ASSERT_TRUE(peekFrame(buf, 5, t, sz) == Frame::INCOMPLETE);
+    ASSERT_TRUE(peekFrame(buf, Cancel::kSize, t, sz) == Frame::OK);
+}
+
+TEST(gateway_accepts_rests_and_publishes_tob) {
+    Harness h;
+    auto    c = h.connect();
+    c.send(limit(1, Side::BUY, 10000, 100));
+    const auto a = expect<Accepted>(c);
+    ASSERT_EQ(a.cl_ord_id, 1u);
+    ASSERT_EQ(a.qty, 100u);
+    ASSERT_GT(a.order_id, 0u);
+    ASSERT_TRUE(quiet(c));
+    const auto q = h.nextMd<MdTob>();
+    ASSERT_EQ(q.symbol, Symbol("AAPL"));
+    ASSERT_EQ(q.bid_price, 10000);
+    ASSERT_EQ(q.bid_qty, 100u);
+}
+
+TEST(gateway_reports_both_sides_of_a_trade) {
+    Harness h;
+    auto    seller = h.connect();
+    auto    buyer  = h.connect();
+    seller.send(limit(10, Side::SELL, 10000, 100));
+    expect<Accepted>(seller);
+    buyer.send(limit(20, Side::BUY, 10000, 30, TimeInForce::IOC));
+    expect<Accepted>(buyer);
+    const auto take = expect<Executed>(buyer);
+    ASSERT_EQ(take.cl_ord_id, 20u);
+    ASSERT_EQ(take.qty, 30u);
+    ASSERT_EQ(take.leaves_qty, 0u);
+    ASSERT_TRUE(take.liquidity == Liquidity::REMOVED);
+    const auto make = expect<Executed>(seller);
+    ASSERT_EQ(make.cl_ord_id, 10u);
+    ASSERT_EQ(make.leaves_qty, 70u);
+    ASSERT_TRUE(make.liquidity == Liquidity::ADDED);
+    ASSERT_EQ(make.match_id, take.match_id);
+    ASSERT_TRUE(quiet(buyer));
+
+    const auto t = h.nextMd<MdTrade>();
+    ASSERT_EQ(t.qty, 30u);
+    ASSERT_EQ(t.match_id, take.match_id);
+    ASSERT_TRUE(t.aggressor == Side::BUY);
+
+    // Market order larger than the book: fill, then the remainder is cancelled.
+    buyer.send(market(21, Side::BUY, 200));
+    expect<Accepted>(buyer);
+    ASSERT_EQ(expect<Executed>(buyer).qty, 70u);
+    const auto rest = expect<Cancelled>(buyer);
+    ASSERT_EQ(rest.qty, 130u);
+    ASSERT_TRUE(rest.reason == CancelReason::NOT_RESTED);
+    ASSERT_EQ(expect<Executed>(seller).leaves_qty, 0u);
+}
+
+TEST(gateway_rejects_bad_requests) {
+    Harness h;
+    auto    c = h.connect();
+    c.send(limit(1, Side::BUY, 10000, 10));
+    expect<Accepted>(c);
+    c.send(limit(1, Side::BUY, 9900, 10));   // cl_ord_id still live
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::DUPLICATE_ORDER_ID);
+    c.send(limit(2, Side::BUY, 10000, 0));
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::INVALID_QUANTITY);
+    c.send(limit(3, Side::BUY, 0, 10));
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::INVALID_PRICE);
+    c.send(Cancel{99});
+    ASSERT_TRUE(expect<CancelRejected>(c).reason == RejectReason::UNKNOWN_ORDER);
+    c.send(Replace{98, 97, 10000, 5});
+    ASSERT_TRUE(expect<CancelRejected>(c).reason == RejectReason::UNKNOWN_ORDER);
+}
+
+TEST(gateway_cancel_and_replace) {
+    Harness h;
+    auto    c = h.connect();
+    c.send(limit(1, Side::SELL, 10100, 50));
+    const auto a = expect<Accepted>(c);
+    c.send(Replace{1, 2, 10200, 40});
+    const auto r = expect<Replaced>(c);
+    ASSERT_EQ(r.orig_cl_ord_id, 1u);
+    ASSERT_EQ(r.new_cl_ord_id, 2u);
+    ASSERT_NE(r.order_id, a.order_id);
+    c.send(Cancel{1});   // the old id is gone
+    ASSERT_TRUE(expect<CancelRejected>(c).reason == RejectReason::UNKNOWN_ORDER);
+    c.send(Cancel{2});
+    const auto x = expect<Cancelled>(c);
+    ASSERT_EQ(x.qty, 40u);
+    ASSERT_TRUE(x.reason == CancelReason::USER);
+    // cl_ord_id 2 may be reused once the order is done.
+    c.send(limit(2, Side::SELL, 10100, 5));
+    expect<Accepted>(c);
+}
+
+TEST(gateway_self_trade_prevention_spans_sessions_of_one_owner) {
+    Harness h;
+    auto    desk1 = h.connect(7);   // same firm on two connections
+    auto    desk2 = h.connect(7);
+    auto    other = h.connect(8);
+    desk1.send(limit(1, Side::SELL, 10000, 10));
+    expect<Accepted>(desk1);
+    other.send(limit(1, Side::SELL, 10000, 10));
+    expect<Accepted>(other);
+
+    NewOrder b = limit(5, Side::BUY, 10000, 15);
+    b.stp      = StpMode::CANCEL_RESTING;
+    desk2.send(b);
+    expect<Accepted>(desk2);
+    const auto stp = expect<Cancelled>(desk1);
+    ASSERT_TRUE(stp.reason == CancelReason::SELF_TRADE);
+    ASSERT_EQ(stp.qty, 10u);
+    ASSERT_EQ(expect<Executed>(desk2).qty, 10u);   // traded with the other firm only
+    ASSERT_EQ(expect<Executed>(other).leaves_qty, 0u);
+    ASSERT_TRUE(quiet(desk2));                     // remaining 5 rests
+}
+
+TEST(gateway_iceberg_shows_only_display_quantity) {
+    Harness h;
+    auto    c = h.connect();
+    NewOrder m    = limit(1, Side::SELL, 10100, 1000);
+    m.display_qty = 100;
+    c.send(m);
+    expect<Accepted>(c);
+    const auto q = h.nextMd<MdTob>();
+    ASSERT_EQ(q.ask_qty, 100u);
+}
+
+TEST(gateway_cancels_orders_on_disconnect) {
+    Harness h;
+    {
+        auto gone = h.connect();
+        gone.send(limit(1, Side::SELL, 10000, 25));
+        expect<Accepted>(gone);
+        ASSERT_EQ(h.nextMd<MdTob>().ask_qty, 25u);
+    }   // connection closed
+    const auto q = h.nextMd<MdTob>();
+    ASSERT_EQ(q.ask_price, 0);
+    ASSERT_EQ(q.ask_qty, 0u);
+    auto c = h.connect();
+    c.send(market(1, Side::BUY, 10));
+    expect<Accepted>(c);
+    ASSERT_EQ(expect<Cancelled>(c).qty, 10u);   // nothing left to trade against
+    h.stop();
+    ASSERT_EQ(h.gw->stats().sessions_closed, 1u);
+}
+
+TEST(gateway_drops_sessions_that_violate_the_protocol) {
+    Harness h;
+    auto    c = h.connect();
+    const unsigned char garbage[] = {0x10, 0x00, 'N', 0x00, 1, 2, 3, 4};   // wrong length for 'N'
+    c.sendRaw(garbage, sizeof garbage);
+    ASSERT_TRUE(c.waitClosed(kTimeoutMs));
+    h.stop();
+    ASSERT_EQ(h.gw->stats().protocol_errors, 1u);
+}
+
+TEST(gateway_pipelined_orders_and_contiguous_market_data) {
+    Harness       h;
+    auto          c = h.connect();
+    constexpr int kOrders = 2000;
+    for (int i = 0; i < kOrders; ++i)
+        c.send(limit(static_cast<std::uint64_t>(i + 1), i % 2 ? Side::BUY : Side::SELL,
+                     i % 2 ? 9900 - i % 50 : 10100 + i % 50, 10));
+    for (int i = 0; i < kOrders; ++i) ASSERT_EQ(expect<Accepted>(c).cl_ord_id, static_cast<std::uint64_t>(i + 1));
+    c.send(market(kOrders + 1, Side::BUY, 1));   // a final event, then drain the feed
+    expect<Accepted>(c);
+    expect<Executed>(c);
+    h.stop();
+    std::vector<MdMessage> all;
+    while (h.md.receive(all, 200)) {}
+    ASSERT_EQ(h.md.gaps(), 0u);
+    ASSERT_EQ(h.md.nextSeq() - 1, h.gw->stats().md_messages);
+}
+
+TEST(gateway_journal_recovery_after_crash_cancels_orphaned_orders) {
+    const fs::path dir = fs::temp_directory_path() / "lob_gateway_journal_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string journal  = (dir / "gw.journal").string();
+    const std::string crashed  = (dir / "crashed.journal").string();
+
+    GatewayConfig cfg;
+    cfg.journal_path = journal;
+    {
+        Harness h(cfg);
+        auto    a = h.connect();
+        auto    b = h.connect();
+        a.send(limit(1, Side::SELL, 10000, 50));
+        expect<Accepted>(a);
+        a.send(limit(2, Side::SELL, 10100, 50));
+        expect<Accepted>(a);
+        b.send(limit(1, Side::BUY, 10000, 20));
+        expect<Accepted>(b);
+        expect<Executed>(b);
+        b.send(limit(2, Side::BUY, 9900, 5));
+        expect<Accepted>(b);
+        // Each record was handed to the OS as it was written: a copy taken
+        // now is what a crash would leave behind.
+        fs::copy_file(journal, crashed);
+    }   // clean shutdown (cancels everything) — irrelevant to the crashed copy
+
+    GatewayConfig restart;
+    restart.journal_path = crashed;
+    Harness h(restart);
+    auto    c = h.connect();
+    c.send(market(1, Side::BUY, 10));   // the recovered asks were cancelled
+    const auto acc = expect<Accepted>(c);
+    ASSERT_EQ(acc.order_id, 5u);        // ids continue past the journal (it used 1-4)
+    ASSERT_EQ(expect<Cancelled>(c).qty, 10u);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().recovered_events, 4u);
+    ASSERT_EQ(h.gw->stats().recovered_cancels, 3u);   // 30 left of #1, all of #2, b's bid
+    fs::remove_all(dir);
+}

@@ -70,6 +70,18 @@ bool parseTif(std::string_view s, TimeInForce& out) noexcept {
     return false;
 }
 
+bool parseStp(std::string_view s, StpMode& out) noexcept {
+    constexpr std::array<StpMode, 4> all = {StpMode::NONE, StpMode::CANCEL_RESTING,
+                                            StpMode::CANCEL_AGGRESSOR, StpMode::CANCEL_BOTH};
+    for (const StpMode m : all) {
+        if (iequals(s, toString(m))) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
+}
+
 MessageParser::LineResult invalid(std::string_view why) noexcept {
     MessageParser::LineResult r;
     r.kind  = Kind::INVALID;
@@ -141,7 +153,7 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
     line = trim(line);
     if (line.empty() || line.front() == '#') return {};
 
-    std::array<std::string_view, 10> f{};
+    std::array<std::string_view, 13> f{};
     std::size_t n = 0;
     for (std::size_t start = 0;;) {
         const std::size_t comma = line.find(',', start);
@@ -151,6 +163,10 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
         start = comma + 1;
     }
     if (n < 7) return invalid("expected at least 7 fields");
+
+    // Optional trailing key=value attributes follow the positional fields.
+    const std::size_t total = n;
+    while (n > 7 && f[n - 1].find('=') != std::string_view::npos) --n;
 
     LineResult  r;
     OrderEvent& ev = r.event;
@@ -208,6 +224,23 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
             if (!qty())                       return invalid("invalid quantity");
             if (!price_at(7, ev.limit_price)) return invalid("invalid limit price");
             break;
+    }
+
+    if (total > n && (ev.type == OrderType::CANCEL || ev.type == OrderType::REPLACE))
+        return invalid("attributes are not allowed on CANCEL/REPLACE");
+    for (std::size_t i = n; i < total; ++i) {
+        const std::size_t      eq  = f[i].find('=');
+        const std::string_view key = trim(f[i].substr(0, eq));
+        const std::string_view val = trim(f[i].substr(eq + 1));
+        if (iequals(key, "DISPLAY")) {
+            if (!parseUnsigned(val, ev.display_qty)) return invalid("invalid display quantity");
+        } else if (iequals(key, "OWNER")) {
+            if (!parseUnsigned(val, ev.owner)) return invalid("invalid owner");
+        } else if (iequals(key, "STP")) {
+            if (!parseStp(val, ev.stp)) return invalid("invalid stp mode");
+        } else {
+            return invalid("unknown order attribute");
+        }
     }
     return r;
 }

@@ -16,6 +16,7 @@ using OrderId   = std::uint64_t;
 using Price     = std::int64_t;    // integer ticks: 1 tick = 0.01, so 150.25 → 15025
 using Qty       = std::uint64_t;
 using Timestamp = std::uint64_t;   // nanoseconds, any monotonic origin
+using OwnerId   = std::uint32_t;   // trading participant (session/firm); 0 = anonymous
 
 inline constexpr Price kTicksPerUnit = 100;
 
@@ -38,11 +39,21 @@ enum class TimeInForce : std::uint8_t {
     POST_ONLY,  // maker-only: rejected if any part would execute on entry
 };
 
+// Self-trade prevention: what happens when an incoming order would execute
+// against a resting order with the same (non-zero) owner.  The incoming
+// order's mode decides.
+enum class StpMode : std::uint8_t {
+    NONE,              // self-trades are allowed
+    CANCEL_RESTING,    // cancel the resting order and keep matching ("cancel oldest")
+    CANCEL_AGGRESSOR,  // cancel the incoming order's remaining quantity ("cancel newest")
+    CANCEL_BOTH,       // cancel the resting order and the incoming remainder
+};
+
 enum class OrderStatus : std::uint8_t {
     ACTIVE,            // working (resting limit or pending stop), nothing filled
     PARTIALLY_FILLED,  // some quantity filled, remainder resting
     FILLED,            // fully executed
-    CANCELLED,         // removed: user cancel, or unfilled IOC/FOK/market remainder
+    CANCELLED,         // removed: user cancel, unfilled IOC/FOK/market remainder, or STP
     REJECTED,          // not accepted; see RejectReason
 };
 
@@ -54,8 +65,9 @@ enum class RejectReason : std::uint8_t {
     DUPLICATE_ORDER_ID,     // id collides with a live order (resting or pending stop)
     UNKNOWN_ORDER,          // cancel/replace target is not live
     POST_ONLY_WOULD_CROSS,  // post-only order would have taken liquidity
+    INVALID_DISPLAY_QUANTITY,  // iceberg display qty > qty, or on an order that cannot rest
 };
-inline constexpr std::size_t kRejectReasonCount = 7;
+inline constexpr std::size_t kRejectReasonCount = 8;
 
 constexpr Side opposite(Side s) noexcept {
     return s == Side::BUY ? Side::SELL : Side::BUY;
@@ -91,6 +103,16 @@ constexpr std::string_view toString(TimeInForce t) noexcept {
     return "?";
 }
 
+constexpr std::string_view toString(StpMode m) noexcept {
+    switch (m) {
+        case StpMode::NONE:             return "NONE";
+        case StpMode::CANCEL_RESTING:   return "CANCEL_RESTING";
+        case StpMode::CANCEL_AGGRESSOR: return "CANCEL_AGGRESSOR";
+        case StpMode::CANCEL_BOTH:      return "CANCEL_BOTH";
+    }
+    return "?";
+}
+
 constexpr std::string_view toString(OrderStatus s) noexcept {
     switch (s) {
         case OrderStatus::ACTIVE:           return "ACTIVE";
@@ -111,6 +133,7 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::DUPLICATE_ORDER_ID:    return "DUPLICATE_ORDER_ID";
         case RejectReason::UNKNOWN_ORDER:         return "UNKNOWN_ORDER";
         case RejectReason::POST_ONLY_WOULD_CROSS: return "POST_ONLY_WOULD_CROSS";
+        case RejectReason::INVALID_DISPLAY_QUANTITY: return "INVALID_DISPLAY_QUANTITY";
     }
     return "?";
 }
@@ -118,6 +141,7 @@ constexpr std::string_view toString(RejectReason r) noexcept {
 std::ostream& operator<<(std::ostream& os, Side s);
 std::ostream& operator<<(std::ostream& os, OrderType t);
 std::ostream& operator<<(std::ostream& os, TimeInForce t);
+std::ostream& operator<<(std::ostream& os, StpMode m);
 std::ostream& operator<<(std::ostream& os, OrderStatus s);
 std::ostream& operator<<(std::ostream& os, RejectReason r);
 
@@ -217,37 +241,55 @@ struct TOBUpdate {
     Qty       best_ask_qty{0};     // aggregate qty at the best ask
 };
 
-// Non-owning view over the trades produced by one book operation.
-class TradeSpan {
-public:
-    constexpr TradeSpan() noexcept = default;
-    constexpr TradeSpan(const Trade* data, std::size_t size) noexcept : data_(data), size_(size) {}
+// A resting order removed by the book itself rather than by its owner: today,
+// by self-trade prevention.  `qty` is the open quantity removed (incl. hidden).
+struct EngineCancel {
+    OrderId order_id{0};
+    Qty     qty{0};
 
-    [[nodiscard]] constexpr const Trade* begin() const noexcept { return data_; }
-    [[nodiscard]] constexpr const Trade* end()   const noexcept { return data_ + size_; }
-    [[nodiscard]] constexpr std::size_t  size()  const noexcept { return size_; }
-    [[nodiscard]] constexpr bool         empty() const noexcept { return size_ == 0; }
-    [[nodiscard]] constexpr const Trade& operator[](std::size_t i) const noexcept { return data_[i]; }
-    [[nodiscard]] constexpr const Trade& front() const noexcept { return data_[0]; }
-    [[nodiscard]] constexpr const Trade& back()  const noexcept { return data_[size_ - 1]; }
+    friend bool operator==(const EngineCancel& a, const EngineCancel& b) noexcept {
+        return a.order_id == b.order_id && a.qty == b.qty;
+    }
+    friend bool operator!=(const EngineCancel& a, const EngineCancel& b) noexcept { return !(a == b); }
+};
+
+// Non-owning view over a contiguous run of book outputs.
+template <class T>
+class Span {
+public:
+    constexpr Span() noexcept = default;
+    constexpr Span(const T* data, std::size_t size) noexcept : data_(data), size_(size) {}
+
+    [[nodiscard]] constexpr const T*    begin() const noexcept { return data_; }
+    [[nodiscard]] constexpr const T*    end()   const noexcept { return data_ + size_; }
+    [[nodiscard]] constexpr std::size_t size()  const noexcept { return size_; }
+    [[nodiscard]] constexpr bool        empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] constexpr const T& operator[](std::size_t i) const noexcept { return data_[i]; }
+    [[nodiscard]] constexpr const T& front() const noexcept { return data_[0]; }
+    [[nodiscard]] constexpr const T& back()  const noexcept { return data_[size_ - 1]; }
 
 private:
-    const Trade* data_{nullptr};
-    std::size_t  size_{0};
+    const T*    data_{nullptr};
+    std::size_t size_{0};
 };
+
+using TradeSpan  = Span<Trade>;
+using CancelSpan = Span<EngineCancel>;
 
 // Outcome of one OrderBook / MatchingEngine operation.
 //
 // `trades` contains every execution caused by the call, including those of
-// stop orders it triggered.  It points into a buffer owned by the book and is
-// valid until the next mutating call on the same book; copy it out if you need
-// it longer.
+// stop orders it triggered; `stp_cancels` lists resting orders that
+// self-trade prevention removed.  Both point into buffers owned by the book and
+// are valid until the next mutating call on the same book; copy them out if
+// you need them longer.
 struct MatchResult {
     OrderStatus  status{OrderStatus::ACTIVE};   // final state of the submitted order
     RejectReason reject_reason{RejectReason::NONE};
     Qty          filled_qty{0};                 // qty of the submitted order executed
-    Qty          leaves_qty{0};                 // qty of the submitted order still working
+    Qty          leaves_qty{0};                 // qty still working, incl. iceberg reserve
     TradeSpan    trades;
+    CancelSpan   stp_cancels;
     bool         tob_changed{false};            // best bid/ask price or qty changed
 
     [[nodiscard]] bool accepted() const noexcept { return status != OrderStatus::REJECTED; }

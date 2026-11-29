@@ -21,8 +21,35 @@ struct OrderInfo {
     TimeInForce tif{TimeInForce::GTC};
     Price       price{0};                 // limit price, or stop price for a pending stop
     Price       limit_price{0};           // STOP_LIMIT only
-    Qty         qty{0};                   // open quantity
+    Qty         qty{0};                   // open displayed quantity
+    Qty         hidden_qty{0};            // iceberg reserve not yet displayed
+    Qty         display_qty{0};           // iceberg peak size; 0 = not an iceberg
     Timestamp   timestamp{0};             // time of entry (kept across priority-preserving replaces)
+    OwnerId     owner{0};
+    StpMode     stp{StpMode::NONE};
+
+    friend bool operator==(const OrderInfo& a, const OrderInfo& b) noexcept {
+        return a.id == b.id && a.side == b.side && a.type == b.type && a.tif == b.tif &&
+               a.price == b.price && a.limit_price == b.limit_price && a.qty == b.qty &&
+               a.hidden_qty == b.hidden_qty && a.display_qty == b.display_qty &&
+               a.timestamp == b.timestamp && a.owner == b.owner && a.stp == b.stp;
+    }
+    friend bool operator!=(const OrderInfo& a, const OrderInfo& b) noexcept { return !(a == b); }
+};
+
+// Complete, order-preserving description of a book: everything needed to
+// rebuild it exactly (snapshots, crash recovery, migration).  `orders` lists
+// bids best → worst, then asks, buy stops and sell stops, each level in time
+// priority.
+struct BookState {
+    Symbol                 symbol;
+    Price                  last_trade_price{0};
+    std::vector<OrderInfo> orders;
+
+    friend bool operator==(const BookState& a, const BookState& b) {
+        return a.symbol == b.symbol && a.last_trade_price == b.last_trade_price && a.orders == b.orders;
+    }
+    friend bool operator!=(const BookState& a, const BookState& b) { return !(a == b); }
 };
 
 // One aggregated price level of an L2 snapshot.
@@ -45,6 +72,18 @@ struct DepthLevel {
 //   match                    O(f)
 //   best bid/ask price & qty O(1)
 // No heap allocation on the hot path once the pools are warm.
+//
+// Icebergs: a GTC/POST_ONLY limit with 0 < display_qty <= qty shows at most
+// display_qty.  When the shown slice is filled, the next slice is taken from
+// the reserve and the order goes to the back of its level (it loses time
+// priority).  An aggressing iceberg executes its full quantity.  Hidden
+// reserve is never in TOB/depth, but FOK checks count it.  Once the reserve is
+// used up the order is an ordinary order.
+//
+// Self-trade prevention: when an aggressor with owner != 0 and a StpMode other
+// than NONE meets a resting order with the same owner, the resting order and/or
+// the aggressor's remainder is cancelled instead of trading (see StpMode).
+// Cancelled resting orders are reported in MatchResult::stp_cancels.
 class OrderBook {
 public:
     explicit OrderBook(Symbol symbol, std::size_t expected_orders = 1024);
@@ -72,6 +111,9 @@ public:
     [[nodiscard]] Qty   bestAskQty()   const noexcept { return asks_.empty() ? 0 : asks_.best()->total_qty; }
     [[nodiscard]] TOBUpdate makeTOB(Timestamp ts) const noexcept;
 
+    // Total iceberg reserve resting on a side (not part of displayed depth).
+    [[nodiscard]] Qty hiddenQty(Side side) const noexcept;
+
     // True if best bid >= best ask.  Never true between operations.
     [[nodiscard]] bool isCrossed() const noexcept;
 
@@ -86,6 +128,16 @@ public:
     [[nodiscard]] std::size_t   pendingStopCount() const noexcept { return pending_stops_; }
     [[nodiscard]] bool          contains(OrderId id) const noexcept { return orders_.find(id) != nullptr; }
     [[nodiscard]] std::optional<OrderInfo> findOrder(OrderId id) const;
+
+    // Full state, in priority order.  OrderBook::fromState(exportState())
+    // yields a book that behaves identically from here on.
+    [[nodiscard]] BookState exportState() const;
+
+    // Rebuilds a book from exportState() output (e.g. read back from a
+    // snapshot).  Orders keep their relative priority within each level.
+    // Throws std::invalid_argument if the state is inconsistent (duplicate
+    // ids, zero quantities, malformed icebergs or stops, a crossed book...).
+    static OrderBook fromState(const BookState& state, std::size_t expected_orders = 1024);
 
     // Aggregated L2 depth, best level first, up to `max_levels` levels.
     [[nodiscard]] std::vector<DepthLevel> depth(Side side, std::size_t max_levels) const;
@@ -114,23 +166,43 @@ private:
     MatchResult       finish(MatchResult r, const Top& before) noexcept;
     MatchResult       reject(RejectReason why, const Top& before) noexcept;
 
+    // Everything needed to execute (and possibly rest) one incoming order.
+    struct Aggressor {
+        OrderId     id;
+        Side        side;
+        Price       limit;     // ignored for market orders
+        Qty         qty;       // total quantity
+        Qty         display;   // iceberg peak; 0 = fully displayed
+        TimeInForce tif;
+        OwnerId     owner;
+        StpMode     stp;
+        Timestamp   ts;
+        bool        limited;   // limit (true) or market (false)
+        bool        killed;    // set by match(): STP cancelled the remainder
+    };
+    struct Iceberg {
+        Qty peak;      // size of each displayed slice
+        Qty reserve;   // quantity not yet displayed (> 0 while tracked)
+    };
+
     [[nodiscard]] RejectReason checkNewOrder(OrderId id, Qty qty) const noexcept;
     [[nodiscard]] bool         wouldCross(Side side, Price price) const noexcept;
-    [[nodiscard]] bool         canFill(Side side, Price limit, bool limited, Qty qty) const noexcept;
+    [[nodiscard]] bool         canFill(const Aggressor& a) const noexcept;
+    [[nodiscard]] Qty          reserveOf(const detail::OrderNode* n) const noexcept;
+    [[nodiscard]] OrderInfo    infoOf(const detail::OrderNode* n) const noexcept;
 
-    void executeLimit (OrderId id, Side side, Price price, Qty qty, TimeInForce tif,
-                       Timestamp ts, MatchResult& r);
-    void executeMarket(OrderId id, Side side, Qty qty, TimeInForce tif, Timestamp ts,
-                       MatchResult& r);
-    void releaseStop  (const detail::OrderNode& stop, Timestamp ts, MatchResult& r);
-    void rest         (OrderId id, Side side, Price price, Qty qty, TimeInForce tif, Timestamp ts);
-    void removeNode   (detail::OrderNode* n) noexcept;
-    void recordTrade  (Price px) noexcept;
-    void runStops     (Timestamp ts);
+    void execute     (Aggressor& a, MatchResult& r);
+    void releaseStop (const detail::OrderNode& stop, Timestamp ts, MatchResult& r);
+    void rest        (const Aggressor& a, Qty remaining);
+    void removeNode  (detail::OrderNode* n) noexcept;
+    void dropIceberg (detail::OrderNode* n) noexcept;   // forget reserve (cancel paths)
+    bool replenish   (detail::OrderNode* n) noexcept;   // next slice; false if no reserve
+    void stpCancel   (detail::OrderNode* n);            // unlink + record; leaves level in place
+    void recordTrade (Price px) noexcept;
+    void runStops    (Timestamp ts);
 
     template <class Ladder>
-    Qty match(Ladder& book, Side aggressor, Price limit, bool limited, Qty qty, OrderId id,
-              Timestamp ts);
+    Qty match(Ladder& book, Aggressor& a);
     template <class Ladder, class Elected>
     void collectStops(Ladder& stops, Elected elected);
 
@@ -143,8 +215,11 @@ private:
     detail::OrderIdMap<detail::OrderNode*> orders_;   // every working order, incl. stops
     detail::ObjectPool<detail::OrderNode>  order_pool_;
     detail::ObjectPool<detail::PriceLevel> level_pool_;
+    detail::OrderIdMap<Iceberg*>           icebergs_;   // resting orders with reserve > 0
+    detail::ObjectPool<Iceberg>            iceberg_pool_;
 
     std::vector<Trade>             trades_;    // per-operation output buffer (capacity reused)
+    std::vector<EngineCancel>      cancels_;   // per-operation STP cancels
     std::vector<detail::OrderNode> elected_;   // scratch: stops released this round
 
     std::size_t pending_stops_{0};

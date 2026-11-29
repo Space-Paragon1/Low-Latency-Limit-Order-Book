@@ -1,5 +1,8 @@
 #include "lob/MatchingEngine.h"
 
+#include <algorithm>
+#include <stdexcept>
+
 namespace lob {
 
 OrderBook* MatchingEngine::getBook(const Symbol& symbol) noexcept {
@@ -29,6 +32,30 @@ OrderBook& MatchingEngine::getOrCreateBook(const Symbol& symbol) {
     cached_symbol_ = symbol;
     cached_book_   = it->second.get();
     return *cached_book_;
+}
+
+std::vector<BookState> MatchingEngine::exportState() const {
+    std::vector<BookState> out;
+    out.reserve(books_.size());
+    for (const auto& [sym, book] : books_) out.push_back(book->exportState());
+    std::sort(out.begin(), out.end(), [](const BookState& a, const BookState& b) {
+        return a.symbol.view() < b.symbol.view();
+    });
+    return out;
+}
+
+void MatchingEngine::restoreBook(const BookState& state) {
+    if (books_.count(state.symbol) != 0)
+        throw std::invalid_argument("MatchingEngine::restoreBook: book already exists for " +
+                                    state.symbol.str());
+    auto book = std::make_unique<OrderBook>(OrderBook::fromState(state, expected_orders_));
+    books_.emplace(state.symbol, std::move(book));
+}
+
+void MatchingEngine::clear() noexcept {
+    books_.clear();
+    cached_book_   = nullptr;
+    cached_symbol_ = Symbol();
 }
 
 MatchResult MatchingEngine::processEvent(const OrderEvent& event) {

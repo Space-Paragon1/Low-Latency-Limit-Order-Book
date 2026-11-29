@@ -9,6 +9,7 @@
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace lob {
 
@@ -42,6 +43,14 @@ public:
     }
     OrderBook&                     getOrCreateBook(const Symbol& symbol);
     [[nodiscard]] std::size_t      bookCount() const noexcept { return books_.size(); }
+
+    // Every book's full state, sorted by symbol (deterministic).
+    [[nodiscard]] std::vector<BookState> exportState() const;
+    // Installs a book rebuilt from `state`.  Throws std::invalid_argument if
+    // a book for that symbol already exists or the state is inconsistent.
+    void restoreBook(const BookState& state);
+    // Drops every book.
+    void clear() noexcept;
 
 private:
     // unique_ptr keeps each book at a stable address across rehashes.

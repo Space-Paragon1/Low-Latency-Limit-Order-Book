@@ -11,6 +11,7 @@ option(LOB_BUILD_TESTS           "Build the test suite"                       ${
 option(LOB_BUILD_BENCHMARKS      "Build the benchmark harness"                ${LOB_TOP_LEVEL})
 option(LOB_BUILD_APPS            "Build the lob_main replay tool"             ${LOB_TOP_LEVEL})
 option(LOB_ENABLE_SANITIZERS     "Instrument with AddressSanitizer + UBSan"   OFF)
+option(LOB_ENABLE_TSAN           "Instrument with ThreadSanitizer"            OFF)
 option(LOB_ENABLE_LTO            "Enable link-time optimisation"              OFF)
 option(LOB_ENABLE_NATIVE         "Tune for the build machine (-march=native)" OFF)
 option(LOB_WARNINGS_AS_ERRORS    "Treat compiler warnings as errors"          OFF)
@@ -43,6 +44,13 @@ else()
             -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
         target_link_options(lob_options INTERFACE -fsanitize=address,undefined)
     endif()
+    if(LOB_ENABLE_TSAN)
+        if(LOB_ENABLE_SANITIZERS)
+            message(FATAL_ERROR "LOB_ENABLE_TSAN cannot be combined with LOB_ENABLE_SANITIZERS")
+        endif()
+        target_compile_options(lob_options INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(lob_options INTERFACE -fsanitize=thread)
+    endif()
     if(LOB_ENABLE_NATIVE)
         include(CheckCXXCompilerFlag)
         check_cxx_compiler_flag(-march=native LOB_HAS_MARCH_NATIVE)
@@ -65,6 +73,8 @@ if(LOB_ENABLE_LTO)
     endif()
 endif()
 
+find_package(Threads REQUIRED)
+
 # ─── Core library ────────────────────────────────────────────────────────────
 add_library(lob_core STATIC
     src/Types.cpp
@@ -72,22 +82,50 @@ add_library(lob_core STATIC
     src/MatchingEngine.cpp
     src/MessageParser.cpp
     src/MarketDataPublisher.cpp
+    src/Threading.cpp
+    src/Pipeline.cpp
+    src/Crc32c.cpp
+    src/Journal.cpp
+    src/Snapshot.cpp
 )
 add_library(lob::core ALIAS lob_core)
 target_include_directories(lob_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(lob_core PUBLIC lob_options)
+target_link_libraries(lob_core PUBLIC lob_options Threads::Threads)
+
+# ─── Network gateway (POSIX sockets) ─────────────────────────────────────────
+set(LOB_HAS_NET OFF)
+if(UNIX)
+    set(LOB_HAS_NET ON)
+    add_library(lob_net STATIC
+        src/net/Socket.cpp
+        src/net/Gateway.cpp
+        src/net/Client.cpp
+    )
+    add_library(lob::net ALIAS lob_net)
+    target_link_libraries(lob_net PUBLIC lob_core)
+endif()
 
 # ─── Replay tool ─────────────────────────────────────────────────────────────
 if(LOB_BUILD_APPS)
     add_executable(lob_main src/main.cpp)
     target_link_libraries(lob_main PRIVATE lob_core)
+    if(LOB_HAS_NET)
+        add_executable(lob_gateway apps/gateway_main.cpp)
+        target_link_libraries(lob_gateway PRIVATE lob_net)
+    endif()
 endif()
 
 # ─── Benchmark ───────────────────────────────────────────────────────────────
 if(LOB_BUILD_BENCHMARKS)
     add_executable(lob_bench benchmark/benchmark.cpp)
     target_link_libraries(lob_bench PRIVATE lob_core)
+    add_executable(lob_pipeline_bench benchmark/pipeline_bench.cpp)
+    target_link_libraries(lob_pipeline_bench PRIVATE lob_core)
+    if(LOB_HAS_NET)
+        add_executable(lob_gateway_bench benchmark/gateway_bench.cpp)
+        target_link_libraries(lob_gateway_bench PRIVATE lob_net)
+    endif()
 endif()
 
 # ─── Tests ───────────────────────────────────────────────────────────────────
@@ -100,9 +138,17 @@ if(LOB_BUILD_TESTS)
         tests/test_stops.cpp
         tests/test_parser.cpp
         tests/test_engine.cpp
+        tests/test_stp_iceberg.cpp
+        tests/test_pipeline.cpp
+        tests/test_journal.cpp
         tests/test_fuzz.cpp
     )
-    target_link_libraries(lob_tests PRIVATE lob_core)
+    if(LOB_HAS_NET)
+        target_sources(lob_tests PRIVATE tests/test_gateway.cpp)
+        target_link_libraries(lob_tests PRIVATE lob_net)   # brings lob_core
+    else()
+        target_link_libraries(lob_tests PRIVATE lob_core)
+    endif()
 
     add_test(NAME unit_tests COMMAND lob_tests)
 
@@ -118,5 +164,10 @@ if(LOB_BUILD_TESTS)
 
     if(LOB_BUILD_BENCHMARKS)
         add_test(NAME bench_smoke COMMAND lob_bench --events 50000 --repeat 1)
+        add_test(NAME pipeline_bench_smoke
+                 COMMAND lob_pipeline_bench --events 50000 --rate 200000 --yield)
+        if(LOB_HAS_NET)
+            add_test(NAME gateway_bench_smoke COMMAND lob_gateway_bench --orders 2000)
+        endif()
     endif()
 endif()

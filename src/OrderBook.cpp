@@ -1,6 +1,7 @@
 #include "lob/OrderBook.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace lob {
 
@@ -14,8 +15,9 @@ constexpr bool reaches(Side aggressor, Price limit, Price resting) noexcept {
     return aggressor == Side::BUY ? limit >= resting : limit <= resting;
 }
 
-constexpr std::size_t kOrderChunk = 4096;   // growth increment once the reservation is used up
-constexpr std::size_t kLevelChunk = 1024;
+constexpr std::size_t kOrderChunk   = 4096;   // growth increment once the reservation is used up
+constexpr std::size_t kLevelChunk   = 1024;
+constexpr std::size_t kIcebergChunk = 256;
 
 }  // namespace
 
@@ -23,9 +25,12 @@ OrderBook::OrderBook(Symbol symbol, std::size_t expected_orders)
     : symbol_(symbol),
       orders_(expected_orders),
       order_pool_(kOrderChunk),
-      level_pool_(kLevelChunk) {
+      level_pool_(kLevelChunk),
+      icebergs_(16),
+      iceberg_pool_(kIcebergChunk) {
     order_pool_.reserve(expected_orders);
     trades_.reserve(256);
+    cancels_.reserve(16);
     elected_.reserve(64);
 }
 
@@ -48,11 +53,13 @@ OrderBook::Top OrderBook::top() const noexcept {
 
 void OrderBook::beginOp() noexcept {
     trades_.clear();
+    cancels_.clear();
     round_traded_ = false;
 }
 
 MatchResult OrderBook::finish(MatchResult r, const Top& before) noexcept {
     r.trades      = TradeSpan(trades_.data(), trades_.size());
+    r.stp_cancels = CancelSpan(cancels_.data(), cancels_.size());
     r.tob_changed = !(top() == before);
     return r;
 }
@@ -75,18 +82,49 @@ bool OrderBook::wouldCross(Side side, Price price) const noexcept {
     return !bids_.empty() && price <= bids_.bestPrice();
 }
 
-bool OrderBook::canFill(Side side, Price limit, bool limited, Qty qty) const noexcept {
+// Reserve of a resting order.  A level with no hidden quantity cannot hold an
+// iceberg, which keeps the side-table lookup off the common path.
+Qty OrderBook::reserveOf(const OrderNode* n) const noexcept {
+    if (n->level->hidden_qty == 0) return 0;
+    const Iceberg* ice = icebergs_.find(n->id);
+    return ice != nullptr ? ice->reserve : 0;
+}
+
+// Would a fill-or-kill aggressor fill completely?  Mirrors match() exactly,
+// including iceberg replenishment and self-trade prevention, without
+// modifying the book.
+bool OrderBook::canFill(const Aggressor& a) const noexcept {
+    const bool stp = a.owner != 0 && a.stp != StpMode::NONE;
     auto scan = [&](const auto& book) {
         Qty available = 0;
         for (std::size_t i = 0; i < book.size(); ++i) {
             const PriceLevel* l = book.at(i);
-            if (limited && !reaches(side, limit, l->price)) return false;
-            available += l->total_qty;
-            if (available >= qty) return true;
+            if (a.limited && !reaches(a.side, a.limit, l->price)) return false;
+            if (!stp) {
+                available += l->total_qty + l->hidden_qty;
+                if (available >= a.qty) return true;
+                continue;
+            }
+            // Walk the queue as match() would.  A same-owner order either drops
+            // out (CANCEL_RESTING) or ends the sweep; replenished iceberg slices
+            // re-queue behind everything at the level, so reserve only counts
+            // if the sweep gets through the whole level.
+            Qty hidden = l->hidden_qty;
+            for (const OrderNode* n = l->head; n != nullptr; n = n->next) {
+                if (n->owner == a.owner) {
+                    if (a.stp != StpMode::CANCEL_RESTING) return false;
+                    hidden -= reserveOf(n);
+                    continue;
+                }
+                available += n->qty;
+                if (available >= a.qty) return true;
+            }
+            available += hidden;
+            if (available >= a.qty) return true;
         }
         return false;
     };
-    return side == Side::BUY ? scan(asks_) : scan(bids_);
+    return a.side == Side::BUY ? scan(asks_) : scan(bids_);
 }
 
 void OrderBook::recordTrade(Price px) noexcept {
@@ -101,60 +139,137 @@ void OrderBook::recordTrade(Price px) noexcept {
     }
 }
 
+// ─── Icebergs and self-trade prevention ──────────────────────────────────────
+
+void OrderBook::dropIceberg(OrderNode* n) noexcept {
+    PriceLevel* lvl = n->level;
+    if (lvl->hidden_qty == 0) return;
+    Iceberg* ice = icebergs_.find(n->id);
+    if (ice == nullptr) return;
+    lvl->hidden_qty -= ice->reserve;
+    icebergs_.erase(n->id);
+    iceberg_pool_.release(ice);
+}
+
+// The shown slice of `n` has just been filled.  If it has reserve, display the
+// next slice at the back of the level (losing time priority) and return true.
+bool OrderBook::replenish(OrderNode* n) noexcept {
+    Iceberg* ice = icebergs_.find(n->id);
+    if (ice == nullptr) return false;
+    PriceLevel* lvl   = n->level;
+    const Qty   slice = std::min(ice->peak, ice->reserve);
+    ice->reserve -= slice;
+    lvl->hidden_qty -= slice;
+    lvl->unlink(n);
+    n->qty = slice;
+    lvl->pushBack(n);
+    if (ice->reserve == 0) {   // last slice: from here on an ordinary order
+        icebergs_.erase(n->id);
+        iceberg_pool_.release(ice);
+    }
+    return true;
+}
+
+// Removes a resting order on behalf of self-trade prevention.  The level is
+// left in its ladder (possibly empty) for the matching loop to retire.
+void OrderBook::stpCancel(OrderNode* n) {
+    cancels_.push_back(EngineCancel{n->id, n->qty + reserveOf(n)});
+    dropIceberg(n);
+    n->level->unlink(n);
+    orders_.erase(n->id);
+    order_pool_.release(n);
+}
+
 // ─── Matching core ────────────────────────────────────────────────────────────
 //
 // Sweeps the opposite side from the best level outward while the aggressor has
 // quantity and (for limit orders) the level is within its limit.  Fully filled
-// resting orders are unlinked and recycled on the spot; emptied levels are
-// popped off the back of the ladder.  Returns the aggressor's unfilled qty.
+// resting orders are unlinked and recycled on the spot (or replenished, for
+// icebergs); emptied levels are popped off the back of the ladder.  Returns the
+// aggressor's unfilled quantity.
 template <class Ladder>
-Qty OrderBook::match(Ladder& book, Side aggressor, Price limit, bool limited, Qty qty,
-                     OrderId id, Timestamp ts) {
+Qty OrderBook::match(Ladder& book, Aggressor& a) {
+    // Copy the aggressor into locals: trades_.push_back() stores through
+    // pointers the compiler cannot prove distinct from `a`, which would
+    // otherwise force every field to be reloaded on every fill.
+    const OrderId   id      = a.id;
+    const Side      side    = a.side;
+    const Price     limit   = a.limit;
+    const bool      limited = a.limited;
+    const Timestamp ts      = a.ts;
+    const OwnerId   owner   = a.owner;
+    const StpMode   mode    = a.stp;
+    const bool      stp     = owner != 0 && mode != StpMode::NONE;
+    bool            killed  = false;
+    Qty             qty     = a.qty;
+
     while (qty > 0 && !book.empty()) {
         PriceLevel* lvl = book.best();
         const Price px  = lvl->price;
-        if (limited && !reaches(aggressor, limit, px)) break;
+        if (limited && !reaches(side, limit, px)) break;
 
-        do {
+        bool traded = false;
+        while (qty > 0 && !lvl->empty()) {
             OrderNode* resting = lvl->head;
-            const Qty  fill    = std::min(qty, resting->qty);
-            trades_.push_back(Trade{ts, symbol_, px, fill, aggressor, resting->id, id});
+            if (stp && resting->owner == owner) {
+                if (mode != StpMode::CANCEL_AGGRESSOR) stpCancel(resting);
+                if (mode != StpMode::CANCEL_RESTING) {
+                    killed = true;
+                    break;
+                }
+                continue;
+            }
+            const Qty fill = std::min(qty, resting->qty);
+            trades_.push_back(Trade{ts, symbol_, px, fill, side, resting->id, id});
+            traded          = true;
             qty            -= fill;
             resting->qty   -= fill;
             lvl->total_qty -= fill;
-            if (resting->qty == 0) {
+            if (resting->qty == 0 && !(lvl->hidden_qty != 0 && replenish(resting))) {
                 lvl->unlink(resting);
                 orders_.erase(resting->id);
                 order_pool_.release(resting);
             }
-        } while (qty > 0 && !lvl->empty());
+        }
 
-        recordTrade(px);
+        if (traded) recordTrade(px);
         if (lvl->empty()) {
             book.popBest();
             level_pool_.release(lvl);
         }
+        if (killed) break;
     }
+    a.killed = killed;
     return qty;
 }
 
-void OrderBook::rest(OrderId id, Side side, Price price, Qty qty, TimeInForce tif, Timestamp ts) {
-    OrderNode* n   = order_pool_.acquire();
-    n->id          = id;
-    n->qty         = qty;
-    n->limit_price = 0;
-    n->timestamp   = ts;
-    n->side        = side;
-    n->type        = OrderType::LIMIT;
-    n->tif         = tif;
-    PriceLevel* lvl = side == Side::BUY ? bids_.findOrCreate(price, level_pool_)
-                                        : asks_.findOrCreate(price, level_pool_);
+void OrderBook::rest(const Aggressor& a, Qty remaining) {
+    const Qty shown = (a.display != 0 && a.display < remaining) ? a.display : remaining;
+    OrderNode* n    = order_pool_.acquire();
+    n->id           = a.id;
+    n->qty          = shown;
+    n->limit_price  = 0;
+    n->timestamp    = a.ts;
+    n->side         = a.side;
+    n->type         = OrderType::LIMIT;
+    n->tif          = a.tif;
+    n->stp          = a.stp;
+    n->owner        = a.owner;
+    PriceLevel* lvl = a.side == Side::BUY ? bids_.findOrCreate(a.limit, level_pool_)
+                                          : asks_.findOrCreate(a.limit, level_pool_);
     lvl->pushBack(n);
-    orders_.insert(id, n);
+    orders_.insert(a.id, n);
+    if (shown < remaining) {
+        Iceberg* ice = iceberg_pool_.acquire();
+        *ice         = Iceberg{a.display, remaining - shown};
+        icebergs_.insert(a.id, ice);
+        lvl->hidden_qty += ice->reserve;
+    }
 }
 
 void OrderBook::removeNode(OrderNode* n) noexcept {
     PriceLevel* lvl = n->level;
+    if (!isStop(n->type)) dropIceberg(n);
     lvl->unlink(n);
     if (lvl->empty()) {
         if (isStop(n->type)) {
@@ -171,43 +286,31 @@ void OrderBook::removeNode(OrderNode* n) noexcept {
     order_pool_.release(n);
 }
 
-void OrderBook::executeLimit(OrderId id, Side side, Price price, Qty qty, TimeInForce tif,
-                             Timestamp ts, MatchResult& r) {
-    if (tif == TimeInForce::POST_ONLY && wouldCross(side, price)) {
+// Runs one incoming limit or market order: TIF checks, matching, then rest or
+// cancel the remainder.
+void OrderBook::execute(Aggressor& a, MatchResult& r) {
+    if (a.limited && a.tif == TimeInForce::POST_ONLY && wouldCross(a.side, a.limit)) {
         r.status        = OrderStatus::REJECTED;
         r.reject_reason = RejectReason::POST_ONLY_WOULD_CROSS;
         return;
     }
-    if (tif == TimeInForce::FOK && !canFill(side, price, /*limited=*/true, qty)) {
+    if (a.tif == TimeInForce::FOK && !canFill(a)) {
         r.status = OrderStatus::CANCELLED;
         return;
     }
 
-    const Qty remaining = side == Side::BUY ? match(asks_, side, price, true, qty, id, ts)
-                                            : match(bids_, side, price, true, qty, id, ts);
-    r.filled_qty = qty - remaining;
+    const Qty remaining = a.side == Side::BUY ? match(asks_, a) : match(bids_, a);
+    r.filled_qty = a.qty - remaining;
 
     if (remaining == 0) {
         r.status = OrderStatus::FILLED;
-    } else if (tif == TimeInForce::IOC || tif == TimeInForce::FOK) {
+    } else if (!a.limited || a.killed || a.tif == TimeInForce::IOC || a.tif == TimeInForce::FOK) {
         r.status = OrderStatus::CANCELLED;
     } else {
-        rest(id, side, price, remaining, tif, ts);
+        rest(a, remaining);
         r.status     = r.filled_qty > 0 ? OrderStatus::PARTIALLY_FILLED : OrderStatus::ACTIVE;
         r.leaves_qty = remaining;
     }
-}
-
-void OrderBook::executeMarket(OrderId id, Side side, Qty qty, TimeInForce tif, Timestamp ts,
-                              MatchResult& r) {
-    if (tif == TimeInForce::FOK && !canFill(side, 0, /*limited=*/false, qty)) {
-        r.status = OrderStatus::CANCELLED;
-        return;
-    }
-    const Qty remaining = side == Side::BUY ? match(asks_, side, 0, false, qty, id, ts)
-                                            : match(bids_, side, 0, false, qty, id, ts);
-    r.filled_qty = qty - remaining;
-    r.status     = remaining == 0 ? OrderStatus::FILLED : OrderStatus::CANCELLED;
 }
 
 // ─── Stop orders ──────────────────────────────────────────────────────────────
@@ -237,10 +340,10 @@ void OrderBook::collectStops(Ladder& stops, Elected elected) {
 }
 
 void OrderBook::releaseStop(const OrderNode& stop, Timestamp ts, MatchResult& r) {
-    if (stop.type == OrderType::STOP_MARKET)
-        executeMarket(stop.id, stop.side, stop.qty, TimeInForce::GTC, ts, r);
-    else
-        executeLimit(stop.id, stop.side, stop.limit_price, stop.qty, TimeInForce::GTC, ts, r);
+    Aggressor a{stop.id,  stop.side, stop.limit_price, stop.qty, 0,
+                TimeInForce::GTC, stop.owner, stop.stp, ts,
+                stop.type == OrderType::STOP_LIMIT, false};
+    execute(a, r);
 }
 
 void OrderBook::runStops(Timestamp ts) {
@@ -283,9 +386,14 @@ MatchResult OrderBook::addLimit(const OrderEvent& ev) {
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (ev.price <= 0) return reject(RejectReason::INVALID_PRICE, before);
+    if (ev.display_qty != 0 && (ev.display_qty > ev.qty || ev.tif == TimeInForce::IOC ||
+                                ev.tif == TimeInForce::FOK))
+        return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
+    Aggressor a{ev.order_id, ev.side, ev.price, ev.qty, ev.display_qty, ev.tif,
+                ev.owner,    ev.stp,  ev.timestamp, true, false};
     MatchResult r;
-    executeLimit(ev.order_id, ev.side, ev.price, ev.qty, ev.tif, ev.timestamp, r);
+    execute(a, r);
     runStops(ev.timestamp);
     return finish(r, before);
 }
@@ -296,9 +404,12 @@ MatchResult OrderBook::addMarket(const OrderEvent& ev) {
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (ev.tif == TimeInForce::POST_ONLY) return reject(RejectReason::INVALID_TIME_IN_FORCE, before);
+    if (ev.display_qty != 0) return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
+    Aggressor a{ev.order_id, ev.side, 0, ev.qty, 0, ev.tif, ev.owner, ev.stp, ev.timestamp,
+                false, false};
     MatchResult r;
-    executeMarket(ev.order_id, ev.side, ev.qty, ev.tif, ev.timestamp, r);
+    execute(a, r);
     runStops(ev.timestamp);
     return finish(r, before);
 }
@@ -311,6 +422,7 @@ MatchResult OrderBook::addStop(const OrderEvent& ev) {
     if (ev.price <= 0) return reject(RejectReason::INVALID_PRICE, before);
     if (ev.type == OrderType::STOP_LIMIT && ev.limit_price <= 0)
         return reject(RejectReason::INVALID_PRICE, before);
+    if (ev.display_qty != 0) return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
     OrderNode stop;
     stop.id          = ev.order_id;
@@ -319,6 +431,8 @@ MatchResult OrderBook::addStop(const OrderEvent& ev) {
     stop.timestamp   = ev.timestamp;
     stop.side        = ev.side;
     stop.type        = ev.type;
+    stop.stp         = ev.stp;
+    stop.owner       = ev.owner;
 
     MatchResult r;
     // The market has already traded through the stop: release immediately.
@@ -356,13 +470,14 @@ MatchResult OrderBook::cancel(OrderId id) {
     return finish(r, before);
 }
 
-// Cancel/replace of a resting limit order.  Side and time-in-force are taken
-// from the original order.  A replace that keeps the price and does not
-// increase the quantity is applied in place and keeps time priority (as on
-// most exchanges); anything else cancels the original and enters a new order
-// at the back of the queue, which may trade immediately.  The request is
-// validated in full before the original is touched, so a rejected replace
-// leaves the book unchanged.
+// Cancel/replace of a resting limit order.  Side, time-in-force, owner, STP
+// mode and iceberg peak are taken from the original order.  A replace that
+// keeps the price and does not increase the open quantity (shown + reserve) is
+// applied in place and keeps time priority (as on most exchanges), trimming
+// reserve before the shown slice; anything else cancels the original and
+// enters a new order at the back of the queue, which may trade immediately.
+// The request is validated in full before the original is touched, so a
+// rejected replace leaves the book unchanged.
 MatchResult OrderBook::replace(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
@@ -374,27 +489,47 @@ MatchResult OrderBook::replace(const OrderEvent& ev) {
     if (new_id != n->id && orders_.find(new_id) != nullptr)
         return reject(RejectReason::DUPLICATE_ORDER_ID, before);
 
+    PriceLevel* lvl     = n->level;
+    Iceberg*    ice     = lvl->hidden_qty != 0 ? icebergs_.find(n->id) : nullptr;
+    const Qty   reserve = ice != nullptr ? ice->reserve : 0;
+
     MatchResult r;
-    if (ev.new_price == n->level->price && ev.new_qty <= n->qty) {
-        n->level->total_qty -= n->qty - ev.new_qty;
-        n->qty = ev.new_qty;
+    if (ev.new_price == lvl->price && ev.new_qty <= n->qty + reserve) {
+        const Qty shown       = std::min(n->qty, ev.new_qty);
+        const Qty new_reserve = ev.new_qty - shown;
+        lvl->total_qty -= n->qty - shown;
+        n->qty = shown;
+        if (ice != nullptr) {
+            lvl->hidden_qty -= reserve - new_reserve;
+            if (new_reserve == 0) {
+                icebergs_.erase(n->id);
+                iceberg_pool_.release(ice);
+                ice = nullptr;
+            } else {
+                ice->reserve = new_reserve;
+            }
+        }
         if (new_id != n->id) {
             orders_.erase(n->id);
+            if (ice != nullptr) {
+                icebergs_.erase(n->id);
+                icebergs_.insert(new_id, ice);
+            }
             n->id = new_id;
             orders_.insert(new_id, n);
         }
         r.status     = OrderStatus::ACTIVE;
-        r.leaves_qty = n->qty;
+        r.leaves_qty = ev.new_qty;
         return finish(r, before);
     }
 
-    const Side        side = n->side;
-    const TimeInForce tif  = n->tif;
-    if (tif == TimeInForce::POST_ONLY && wouldCross(side, ev.new_price))
+    Aggressor a{new_id,  n->side,  ev.new_price, ev.new_qty, ice != nullptr ? ice->peak : 0,
+                n->tif,  n->owner, n->stp,       ev.timestamp, true, false};
+    if (a.tif == TimeInForce::POST_ONLY && wouldCross(a.side, a.limit))
         return reject(RejectReason::POST_ONLY_WOULD_CROSS, before);
 
     removeNode(n);
-    executeLimit(new_id, side, ev.new_price, ev.new_qty, tif, ev.timestamp, r);
+    execute(a, r);
     runStops(ev.timestamp);
     return finish(r, before);
 }
@@ -410,11 +545,106 @@ bool OrderBook::isCrossed() const noexcept {
     return !bids_.empty() && !asks_.empty() && bids_.bestPrice() >= asks_.bestPrice();
 }
 
+Qty OrderBook::hiddenQty(Side side) const noexcept {
+    Qty sum = 0;
+    if (side == Side::BUY)
+        for (std::size_t i = 0; i < bids_.size(); ++i) sum += bids_.at(i)->hidden_qty;
+    else
+        for (std::size_t i = 0; i < asks_.size(); ++i) sum += asks_.at(i)->hidden_qty;
+    return sum;
+}
+
+OrderInfo OrderBook::infoOf(const OrderNode* n) const noexcept {
+    const Iceberg* ice =
+        (!isStop(n->type) && n->level->hidden_qty != 0) ? icebergs_.find(n->id) : nullptr;
+    OrderInfo info;
+    info.id          = n->id;
+    info.side        = n->side;
+    info.type        = n->type;
+    info.tif         = n->tif;
+    info.price       = n->level->price;
+    info.limit_price = n->limit_price;
+    info.qty         = n->qty;
+    info.hidden_qty  = ice != nullptr ? ice->reserve : 0;
+    info.display_qty = ice != nullptr ? ice->peak : 0;
+    info.timestamp   = n->timestamp;
+    info.owner       = n->owner;
+    info.stp         = n->stp;
+    return info;
+}
+
 std::optional<OrderInfo> OrderBook::findOrder(OrderId id) const {
     const OrderNode* n = orders_.find(id);
     if (n == nullptr) return std::nullopt;
-    return OrderInfo{n->id, n->side, n->type, n->tif, n->level->price, n->limit_price, n->qty,
-                     n->timestamp};
+    return infoOf(n);
+}
+
+BookState OrderBook::exportState() const {
+    BookState st;
+    st.symbol           = symbol_;
+    st.last_trade_price = last_trade_price_;
+    st.orders.reserve(orders_.size());
+    auto collect = [&](const auto& ladder) {
+        for (std::size_t i = 0; i < ladder.size(); ++i)
+            for (const OrderNode* n = ladder.at(i)->head; n != nullptr; n = n->next)
+                st.orders.push_back(infoOf(n));
+    };
+    collect(bids_);
+    collect(asks_);
+    collect(buy_stops_);
+    collect(sell_stops_);
+    return st;
+}
+
+OrderBook OrderBook::fromState(const BookState& st, std::size_t expected_orders) {
+    OrderBook b(st.symbol, std::max(expected_orders, st.orders.size()));
+    auto fail = [](const OrderInfo& o, const char* why) {
+        throw std::invalid_argument("OrderBook::fromState: order " + std::to_string(o.id) + ": " + why);
+    };
+    if (st.last_trade_price < 0)
+        throw std::invalid_argument("OrderBook::fromState: negative last trade price");
+    b.last_trade_price_ = st.last_trade_price;
+
+    for (const OrderInfo& o : st.orders) {
+        const bool stop = isStop(o.type);
+        if (!stop && o.type != OrderType::LIMIT) fail(o, "not a LIMIT or STOP order");
+        if (o.qty == 0)                          fail(o, "zero quantity");
+        if (o.price <= 0)                        fail(o, "non-positive price");
+        if (b.orders_.find(o.id) != nullptr)     fail(o, "duplicate id");
+        if (o.type == OrderType::STOP_LIMIT && o.limit_price <= 0) fail(o, "stop-limit without a limit price");
+        if (stop && (o.hidden_qty != 0 || o.display_qty != 0))     fail(o, "stop with iceberg fields");
+        if (o.hidden_qty != 0 && (o.display_qty == 0 || o.qty > o.display_qty))
+            fail(o, "inconsistent iceberg (shown slice must be <= peak)");
+        if (o.hidden_qty == 0 && o.display_qty != 0) fail(o, "iceberg peak without reserve");
+
+        OrderNode* n   = b.order_pool_.acquire();
+        n->id          = o.id;
+        n->qty         = o.qty;
+        n->limit_price = o.type == OrderType::STOP_LIMIT ? o.limit_price : 0;
+        n->timestamp   = o.timestamp;
+        n->side        = o.side;
+        n->type        = o.type;
+        n->tif         = o.tif;
+        n->stp         = o.stp;
+        n->owner       = o.owner;
+        PriceLevel* lvl =
+            stop ? (o.side == Side::BUY ? b.buy_stops_.findOrCreate(o.price, b.level_pool_)
+                                        : b.sell_stops_.findOrCreate(o.price, b.level_pool_))
+                 : (o.side == Side::BUY ? b.bids_.findOrCreate(o.price, b.level_pool_)
+                                        : b.asks_.findOrCreate(o.price, b.level_pool_));
+        lvl->pushBack(n);
+        b.orders_.insert(o.id, n);
+        if (stop) ++b.pending_stops_;
+        if (o.hidden_qty != 0) {
+            Iceberg* ice = b.iceberg_pool_.acquire();
+            *ice         = Iceberg{o.display_qty, o.hidden_qty};
+            b.icebergs_.insert(o.id, ice);
+            lvl->hidden_qty += o.hidden_qty;
+        }
+    }
+    std::string err;
+    if (!b.validate(&err)) throw std::invalid_argument("OrderBook::fromState: " + err);
+    return b;
 }
 
 std::vector<DepthLevel> OrderBook::depth(Side side, std::size_t max_levels) const {
@@ -434,9 +664,10 @@ std::vector<DepthLevel> OrderBook::depth(Side side, std::size_t max_levels) cons
 
 bool OrderBook::validate(std::string* error) const {
     std::string msg;
-    std::size_t nodes  = 0;
-    std::size_t stops  = 0;
-    std::size_t levels = 0;
+    std::size_t nodes    = 0;
+    std::size_t stops    = 0;
+    std::size_t levels   = 0;
+    std::size_t icebergs = 0;
 
     auto check_ladder = [&](const auto& ladder, Side side, bool stop_ladder, const char* name) {
         for (std::size_t i = 0; i < ladder.size(); ++i) {
@@ -450,9 +681,10 @@ bool OrderBook::validate(std::string* error) const {
                 msg = where + ": empty level left in ladder";
                 return false;
             }
-            Qty              sum   = 0;
-            std::uint32_t    count = 0;
-            const OrderNode* prev  = nullptr;
+            Qty              sum    = 0;
+            Qty              hidden = 0;
+            std::uint32_t    count  = 0;
+            const OrderNode* prev   = nullptr;
             for (const OrderNode* n = l->head; n != nullptr; n = n->next) {
                 const std::string who = where + " order " + std::to_string(n->id);
                 if (n->level != l)                 { msg = who + ": bad level back-pointer"; return false; }
@@ -461,13 +693,21 @@ bool OrderBook::validate(std::string* error) const {
                 if (n->qty == 0)                   { msg = who + ": zero open quantity"; return false; }
                 if (isStop(n->type) != stop_ladder) { msg = who + ": wrong order type for ladder"; return false; }
                 if (orders_.find(n->id) != n)      { msg = who + ": missing from id map"; return false; }
+                if (const Iceberg* ice = icebergs_.find(n->id)) {
+                    if (stop_ladder)           { msg = who + ": stop with iceberg state"; return false; }
+                    if (ice->reserve == 0)     { msg = who + ": tracked iceberg with no reserve"; return false; }
+                    if (n->qty > ice->peak)    { msg = who + ": shown slice larger than peak"; return false; }
+                    hidden += ice->reserve;
+                    ++icebergs;
+                }
                 sum += n->qty;
                 ++count;
                 prev = n;
             }
-            if (l->tail != prev)        { msg = where + ": bad tail pointer"; return false; }
-            if (sum != l->total_qty)    { msg = where + ": total_qty mismatch"; return false; }
-            if (count != l->order_count) { msg = where + ": order_count mismatch"; return false; }
+            if (l->tail != prev)          { msg = where + ": bad tail pointer"; return false; }
+            if (sum != l->total_qty)      { msg = where + ": total_qty mismatch"; return false; }
+            if (hidden != l->hidden_qty)  { msg = where + ": hidden_qty mismatch"; return false; }
+            if (count != l->order_count)  { msg = where + ": order_count mismatch"; return false; }
             nodes += count;
             if (stop_ladder) stops += count;
             ++levels;
@@ -480,11 +720,13 @@ bool OrderBook::validate(std::string* error) const {
                     check_ladder(buy_stops_, Side::BUY, true, "buy-stop") &&
                     check_ladder(sell_stops_, Side::SELL, true, "sell-stop");
     if (ok) {
-        if (nodes != orders_.size())             msg = "id map size does not match linked orders";
-        else if (stops != pending_stops_)        msg = "pending stop count mismatch";
-        else if (order_pool_.inUse() != nodes)   msg = "order pool leak";
-        else if (level_pool_.inUse() != levels)  msg = "price level pool leak";
-        else if (isCrossed())                    msg = "book is crossed";
+        if (nodes != orders_.size())                  msg = "id map size does not match linked orders";
+        else if (stops != pending_stops_)             msg = "pending stop count mismatch";
+        else if (order_pool_.inUse() != nodes)        msg = "order pool leak";
+        else if (level_pool_.inUse() != levels)       msg = "price level pool leak";
+        else if (icebergs != icebergs_.size())        msg = "iceberg table has orphaned entries";
+        else if (iceberg_pool_.inUse() != icebergs)   msg = "iceberg pool leak";
+        else if (isCrossed())                         msg = "book is crossed";
     }
     if (msg.empty()) return true;
     if (error != nullptr) *error = msg;

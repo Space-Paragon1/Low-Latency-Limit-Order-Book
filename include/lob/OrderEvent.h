@@ -14,16 +14,33 @@ struct OrderEvent {
     OrderType   type{OrderType::LIMIT};
     Side        side{Side::BUY};
     TimeInForce tif{TimeInForce::GTC};
+    StpMode     stp{StpMode::NONE};   // self-trade prevention mode (needs owner != 0)
+    OwnerId     owner{0};             // participant id for self-trade prevention; 0 = none
     OrderId     order_id{0};
     Price       price{0};          // LIMIT: limit price.  STOP_*: stop (trigger) price.
-    Qty         qty{0};
+    Qty         qty{0};            // total quantity (displayed + reserve)
     Price       limit_price{0};    // STOP_LIMIT: limit price of the released order.
+    Qty         display_qty{0};    // LIMIT: iceberg peak (shown) size; 0 = fully displayed
 
-    // REPLACE only.  `order_id` is the order being replaced; side and
-    // time-in-force are inherited from it.
+    // REPLACE only.  `order_id` is the order being replaced; side,
+    // time-in-force, owner, STP mode and iceberg peak are inherited from it.
     OrderId     new_order_id{0};
     Price       new_price{0};
     Qty         new_qty{0};
+
+    // Builder-style modifiers, e.g.
+    //   OrderEvent::limit(...).withDisplay(100).withOwner(7, StpMode::CANCEL_RESTING)
+    [[nodiscard]] OrderEvent withDisplay(Qty shown) const noexcept {
+        OrderEvent e  = *this;
+        e.display_qty = shown;
+        return e;
+    }
+    [[nodiscard]] OrderEvent withOwner(OwnerId who, StpMode mode = StpMode::NONE) const noexcept {
+        OrderEvent e = *this;
+        e.owner      = who;
+        e.stp        = mode;
+        return e;
+    }
 
     static OrderEvent limit(Timestamp ts, Symbol sym, OrderId id, Side side, Price price,
                             Qty qty, TimeInForce tif = TimeInForce::GTC) noexcept {

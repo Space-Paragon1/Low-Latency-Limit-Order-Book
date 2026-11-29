@@ -15,12 +15,17 @@ namespace lob {
 //
 // Input, one event per line ('#' comments and blank lines are skipped):
 //
-//   timestamp,symbol,LIMIT,id,side,price,qty[,tif]
-//   timestamp,symbol,MARKET,id,side,price,qty[,tif]          price ignored
+//   timestamp,symbol,LIMIT,id,side,price,qty[,tif][,attr=value...]
+//   timestamp,symbol,MARKET,id,side,price,qty[,tif][,attr=value...]   price ignored
 //   timestamp,symbol,CANCEL,id,side,price,qty                side/price/qty ignored
 //   timestamp,symbol,REPLACE,id,side,price,qty,new_id,new_price,new_qty
-//   timestamp,symbol,STOP_MARKET,id,side,stop_price,qty[,0]
-//   timestamp,symbol,STOP_LIMIT,id,side,stop_price,qty,limit_price
+//   timestamp,symbol,STOP_MARKET,id,side,stop_price,qty[,0][,attr=value...]
+//   timestamp,symbol,STOP_LIMIT,id,side,stop_price,qty,limit_price[,attr=value...]
+//
+//   attributes (optional, any order, after the positional fields):
+//     display=N   iceberg: show at most N of qty (LIMIT, GTC/POST_ONLY only)
+//     owner=N     participant id for self-trade prevention (0 = none)
+//     stp=MODE    NONE | CANCEL_RESTING | CANCEL_AGGRESSOR | CANCEL_BOTH
 //
 //   side   BUY | SELL                      (case-insensitive)
 //   tif    GTC | IOC | FOK | POST_ONLY     (case-insensitive, default GTC)
