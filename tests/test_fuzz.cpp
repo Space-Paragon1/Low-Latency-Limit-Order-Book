@@ -4,8 +4,9 @@
 // intrusive lists, pools or hash maps) implements the same documented
 // semantics as OrderBook.  Random order flow is driven through both, and after
 // every operation the test compares status, reject reason, filled/leaves qty,
-// every trade and self-trade-prevention cancel, the top of book, hidden
-// (iceberg) quantity and the tob_changed flag, then runs OrderBook::validate().  Any divergence prints the seed and step to replay.
+// every trade, self-trade-prevention cancel and GTD expiry, the top of book,
+// hidden (iceberg) quantity and the tob_changed flag, then runs
+// OrderBook::validate().  Any divergence prints the seed and step to replay.
 //
 // Scale with LOB_FUZZ_SEEDS (default 200 seeds x 2500 ops).
 
@@ -30,6 +31,7 @@ public:
         Qty                       leaves{0};
         std::vector<Trade>        trades;
         std::vector<EngineCancel> cancels;
+        std::vector<EngineCancel> expired;
     };
 
     explicit ReferenceBook(Symbol sym) : sym_(sym) {}
@@ -38,9 +40,11 @@ public:
         trades_.clear();
         cancels_.clear();
         traded_ = false;
+        const std::vector<EngineCancel> expired = expireDue(ev.timestamp);
         Result r  = dispatch(ev);
         r.trades  = trades_;
         r.cancels = cancels_;
+        r.expired = expired;
         return r;
     }
 
@@ -82,6 +86,7 @@ private:
         TimeInForce   tif;
         OwnerId       owner;
         StpMode       stp;
+        Timestamp     expire;   // GTD only
     };
     struct Stop {
         OrderId       id;
@@ -105,6 +110,7 @@ private:
         OwnerId     owner;
         StpMode     stp;
         Timestamp   ts;
+        Timestamp   expire;
     };
 
     static Result rej(RejectReason why) {
@@ -112,6 +118,24 @@ private:
         r.status = OrderStatus::REJECTED;
         r.reason = why;
         return r;
+    }
+
+    // Every GTD order due at `now` leaves the book first: earliest expiry,
+    // then lowest id.
+    std::vector<EngineCancel> expireDue(Timestamp now) {
+        std::vector<Order> due;
+        for (const auto& o : orders_)
+            if (o.tif == TimeInForce::GTD && o.expire <= now) due.push_back(o);
+        std::sort(due.begin(), due.end(), [](const Order& a, const Order& b) {
+            return a.expire != b.expire ? a.expire < b.expire : a.id < b.id;
+        });
+        std::vector<EngineCancel> out;
+        for (const auto& o : due) {
+            out.push_back(EngineCancel{o.id, o.qty + o.reserve});
+            orders_.erase(std::find_if(orders_.begin(), orders_.end(),
+                                       [&](const Order& x) { return x.id == o.id; }));
+        }
+        return out;
     }
 
     bool live(OrderId id) const {
@@ -210,7 +234,7 @@ private:
         } else {
             const Qty shown = (a.display != 0 && a.display < rem) ? a.display : rem;
             orders_.push_back(Order{a.id, a.side, a.limit, shown, rem - shown, a.display, seq_++,
-                                    a.tif, a.owner, a.stp});
+                                    a.tif, a.owner, a.stp, a.expire});
             r.status = r.filled > 0 ? OrderStatus::PARTIALLY_FILLED : OrderStatus::ACTIVE;
             r.leaves = rem;
         }
@@ -219,7 +243,7 @@ private:
 
     Result release(const Stop& s, Timestamp ts) {
         return exec(Incoming{s.id, s.side, s.type == OrderType::STOP_LIMIT, s.limit, s.qty, 0,
-                             TimeInForce::GTC, s.owner, s.stp, ts});
+                             TimeInForce::GTC, s.owner, s.stp, ts, 0});
     }
 
     void runStops(Timestamp ts) {
@@ -251,21 +275,25 @@ private:
                 if (ev.qty == 0)      return rej(RejectReason::INVALID_QUANTITY);
                 if (live(ev.order_id)) return rej(RejectReason::DUPLICATE_ORDER_ID);
                 if (ev.price <= 0)    return rej(RejectReason::INVALID_PRICE);
+                if (ev.tif == TimeInForce::GTD ? ev.expire_time <= ev.timestamp : ev.expire_time != 0)
+                    return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0 &&
                     (ev.display_qty > ev.qty || ev.tif == TimeInForce::IOC || ev.tif == TimeInForce::FOK))
                     return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
                 Result r = exec(Incoming{ev.order_id, ev.side, true, ev.price, ev.qty, ev.display_qty,
-                                         ev.tif, ev.owner, ev.stp, ev.timestamp});
+                                         ev.tif, ev.owner, ev.stp, ev.timestamp, ev.expire_time});
                 runStops(ev.timestamp);
                 return r;
             }
             case OrderType::MARKET: {
                 if (ev.qty == 0)      return rej(RejectReason::INVALID_QUANTITY);
                 if (live(ev.order_id)) return rej(RejectReason::DUPLICATE_ORDER_ID);
-                if (ev.tif == TimeInForce::POST_ONLY) return rej(RejectReason::INVALID_TIME_IN_FORCE);
+                if (ev.tif == TimeInForce::POST_ONLY || ev.tif == TimeInForce::GTD)
+                    return rej(RejectReason::INVALID_TIME_IN_FORCE);
+                if (ev.expire_time != 0) return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0) return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
                 Result r = exec(Incoming{ev.order_id, ev.side, false, 0, ev.qty, 0, ev.tif, ev.owner,
-                                         ev.stp, ev.timestamp});
+                                         ev.stp, ev.timestamp, 0});
                 runStops(ev.timestamp);
                 return r;
             }
@@ -299,7 +327,8 @@ private:
                     Result r; r.status = OrderStatus::ACTIVE; r.leaves = ev.new_qty; return r;
                 }
                 const Incoming a{ev.new_order_id, o.side, true, ev.new_price, ev.new_qty,
-                                 o.reserve > 0 ? o.peak : 0, o.tif, o.owner, o.stp, ev.timestamp};
+                                 o.reserve > 0 ? o.peak : 0, o.tif, o.owner, o.stp, ev.timestamp,
+                                 o.expire};
                 if (a.tif == TimeInForce::POST_ONLY && wouldCross(a.side, a.limit))
                     return rej(RejectReason::POST_ONLY_WOULD_CROSS);
                 orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -314,6 +343,8 @@ private:
                 if (ev.price <= 0)    return rej(RejectReason::INVALID_PRICE);
                 if (ev.type == OrderType::STOP_LIMIT && ev.limit_price <= 0)
                     return rej(RejectReason::INVALID_PRICE);
+                if (ev.tif == TimeInForce::GTD) return rej(RejectReason::INVALID_TIME_IN_FORCE);
+                if (ev.expire_time != 0) return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0) return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
                 const Stop s{ev.order_id, ev.type, ev.side, ev.price,
                              ev.type == OrderType::STOP_LIMIT ? ev.limit_price : 0, ev.qty, seq_++,
@@ -326,6 +357,8 @@ private:
                 stops_.push_back(s);
                 Result r; r.status = OrderStatus::ACTIVE; r.leaves = ev.qty; return r;
             }
+            case OrderType::EXPIRE:
+                return Result{};   // expiry already ran in apply()
         }
         return rej(RejectReason::NONE);
     }
@@ -357,15 +390,16 @@ public:
         if (roll < 40) {
             OrderEvent e = OrderEvent::limit(ts, s, newId(), side, px, qty, tif());
             if (pct() < 25) e = e.withDisplay(between(1, qty + 2));   // iceberg (sometimes invalid)
-            return owned(e);
+            return owned(expiry(e, ts));
         }
         if (roll < 50) {
             const int t = pct();
-            const TimeInForce mtif = t < 80 ? TimeInForce::GTC : t < 90 ? TimeInForce::IOC
-                                   : t < 95 ? TimeInForce::FOK : TimeInForce::POST_ONLY;
+            const TimeInForce mtif = t < 78 ? TimeInForce::GTC : t < 88 ? TimeInForce::IOC
+                                   : t < 94 ? TimeInForce::FOK : t < 97 ? TimeInForce::POST_ONLY
+                                   : TimeInForce::GTD;
             OrderEvent e = OrderEvent::market(ts, s, newId(), side, qty, mtif);
             if (pct() < 2) e = e.withDisplay(1);
-            return owned(e);
+            return owned(expiry(e, ts));
         }
         if (roll < 70) return OrderEvent::cancel(ts, s, existingId());
         if (roll < 85) {
@@ -374,11 +408,13 @@ public:
             const OrderId new_id = pick < 50 ? old_id : pick < 90 ? newId() : existingId();
             return OrderEvent::replace(ts, s, old_id, new_id, px, qty);
         }
+        if (roll >= 98) return OrderEvent::expire(ts, s);
         const Price stop = price(93, 107);
         OrderEvent  e    = coin() ? OrderEvent::stopMarket(ts, s, newId(), side, stop, qty)
                                   : OrderEvent::stopLimit(ts, s, newId(), side, stop, price(93, 107), qty);
         if (pct() < 2) e = e.withDisplay(1);
-        return owned(e);
+        if (pct() < 2) e.tif = TimeInForce::GTD;
+        return owned(expiry(e, ts));
     }
 
 private:
@@ -390,6 +426,18 @@ private:
         return e.withOwner(who, mode);
     }
 
+    // GTD orders get an expiry up to 80 events out (sometimes invalid);
+    // other orders occasionally carry a stray expiry, which must be rejected.
+    OrderEvent expiry(OrderEvent e, Timestamp ts) {
+        if (e.tif == TimeInForce::GTD) {
+            const int p = pct();
+            e.expire_time = p < 3 ? 0 : p < 6 ? ts : ts + between(1, 80);
+        } else if (pct() == 0) {
+            e.expire_time = ts + 10;
+        }
+        return e;
+    }
+
     int  pct()  { return static_cast<int>(rng_() % 100); }
     bool coin() { return (rng_() & 1) != 0; }
     std::uint64_t between(std::uint64_t lo, std::uint64_t hi) { return lo + rng_() % (hi - lo + 1); }
@@ -399,8 +447,8 @@ private:
     }
     TimeInForce tif() {
         const int t = pct();
-        return t < 70 ? TimeInForce::GTC : t < 80 ? TimeInForce::IOC
-             : t < 90 ? TimeInForce::FOK : TimeInForce::POST_ONLY;
+        return t < 58 ? TimeInForce::GTC : t < 68 ? TimeInForce::IOC
+             : t < 78 ? TimeInForce::FOK : t < 86 ? TimeInForce::POST_ONLY : TimeInForce::GTD;
     }
     OrderId newId() {
         if (!used_.empty() && pct() < 5) return used_[rng_() % used_.size()];   // collide / reuse
@@ -422,7 +470,8 @@ std::string describe(const OrderEvent& ev) {
     os << ev.type << " id=" << ev.order_id << ' ' << ev.side << " px=" << ev.price
        << " qty=" << ev.qty << " tif=" << ev.tif << " limit=" << ev.limit_price
        << " new_id=" << ev.new_order_id << " new_px=" << ev.new_price << " new_qty=" << ev.new_qty
-       << " display=" << ev.display_qty << " owner=" << ev.owner << " stp=" << ev.stp;
+       << " display=" << ev.display_qty << " owner=" << ev.owner << " stp=" << ev.stp
+       << " expire=" << ev.expire_time;
     return os.str();
 }
 
@@ -439,7 +488,7 @@ TEST(fuzz_order_book_matches_reference_model) {
     constexpr int kOps = 2500;
 
     std::uint64_t total_trades = 0, total_rejects = 0, total_ops = 0, total_stp = 0,
-                  total_refills = 0;
+                  total_refills = 0, total_expired = 0;
     for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
         OrderBook     book(th::kSym, 64);
         ReferenceBook ref(th::kSym);
@@ -477,6 +526,11 @@ TEST(fuzz_order_book_matches_reference_model) {
                      " vs reference " + std::to_string(want.cancels.size()));
             for (std::size_t i = 0; i < want.cancels.size(); ++i)
                 if (got.stp_cancels[i] != want.cancels[i]) fail("stp cancel #" + std::to_string(i) + " differs");
+            if (got.expired.size() != want.expired.size())
+                fail("expired count " + std::to_string(got.expired.size()) + " vs reference " +
+                     std::to_string(want.expired.size()));
+            for (std::size_t i = 0; i < want.expired.size(); ++i)
+                if (got.expired[i] != want.expired[i]) fail("expiry #" + std::to_string(i) + " differs");
             if (!sameTop(book.makeTOB(ts), ref_now)) fail("top of book differs");
             if (book.hiddenQty(Side::BUY) != ref.hidden(Side::BUY) ||
                 book.hiddenQty(Side::SELL) != ref.hidden(Side::SELL))
@@ -489,6 +543,7 @@ TEST(fuzz_order_book_matches_reference_model) {
             total_trades += want.trades.size();
             total_rejects += got.accepted() ? 0 : 1;
             total_stp += want.cancels.size();
+            total_expired += want.expired.size();
             ++total_ops;
         }
         total_refills += ref.refills();
@@ -498,4 +553,5 @@ TEST(fuzz_order_book_matches_reference_model) {
     ASSERT_GT(total_rejects, total_ops / 50);
     ASSERT_GT(total_stp, total_ops / 100);
     ASSERT_GT(total_refills, total_ops / 100);
+    ASSERT_GT(total_expired, total_ops / 200);
 }

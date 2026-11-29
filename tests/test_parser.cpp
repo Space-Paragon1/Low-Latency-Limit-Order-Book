@@ -107,6 +107,18 @@ TEST(parse_order_attributes) {
     ASSERT_EQ(ev->owner, 9u);
 }
 
+TEST(parse_gtd_and_expire_events) {
+    auto ev = MessageParser::parseCSVLine("10,AAPL,LIMIT,7,BUY,10.00,100,GTD,expire=500");
+    ASSERT_TRUE(ev.has_value());
+    ASSERT_EQ(ev->tif, TimeInForce::GTD);
+    ASSERT_EQ(ev->expire_time, 500u);
+    ev = MessageParser::parseCSVLine("20, AAPL , expire");
+    ASSERT_TRUE(ev.has_value());
+    ASSERT_EQ(ev->type, OrderType::EXPIRE);
+    ASSERT_EQ(ev->timestamp, 20u);
+    ASSERT_EQ(ev->symbol, Symbol("AAPL"));
+}
+
 TEST(parse_comments_and_blanks_are_skipped) {
     ASSERT_EQ(MessageParser::parseLine("# a comment").kind, Kind::SKIP);
     ASSERT_EQ(MessageParser::parseLine("   ").kind, Kind::SKIP);
@@ -165,6 +177,9 @@ TEST(parse_reports_reasons_for_bad_lines) {
         {"1,A,MARKET,1,BUY,0,1,stp=SOMETIMES", "invalid stp mode"},
         {"1,A,LIMIT,1,BUY,1,1,colour=red", "unknown order attribute"},
         {"1,A,CANCEL,1,BUY,0,0,owner=1", "attributes are not allowed on CANCEL/REPLACE"},
+        {"1,A,LIMIT,1,BUY,1,1,GTD,expire=soon", "invalid expire time"},
+        {"1,A,EXPIRE,1", "administrative events take exactly 3 fields"},
+        {"1,A", "expected at least 7 fields"},
     };
     for (const auto& c : cases) {
         const auto r = MessageParser::parseLine(c.line);

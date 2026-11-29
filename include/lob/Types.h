@@ -30,6 +30,9 @@ enum class OrderType : std::uint8_t {
     REPLACE,
     STOP_MARKET,   // releases a market order once the stop price trades
     STOP_LIMIT,    // releases a limit order once the stop price trades
+    // Administrative events (no order id): part of the sequenced input stream
+    // so that replaying a journal reproduces them exactly.
+    EXPIRE,        // remove every GTD order whose expiry is <= the event timestamp
 };
 
 enum class TimeInForce : std::uint8_t {
@@ -37,7 +40,13 @@ enum class TimeInForce : std::uint8_t {
     IOC,        // immediate-or-cancel: take what is available, cancel the rest
     FOK,        // fill-or-kill: fill the whole quantity immediately or do nothing
     POST_ONLY,  // maker-only: rejected if any part would execute on entry
+    GTD,        // good-till-date: like GTC, but expires at OrderEvent::expire_time
 };
+
+// Highest enumerator of each enum that is written to files or the wire.
+// Decoders reject anything above these.
+inline constexpr OrderType   kLastOrderType   = OrderType::EXPIRE;
+inline constexpr TimeInForce kLastTimeInForce = TimeInForce::GTD;
 
 // Self-trade prevention: what happens when an incoming order would execute
 // against a resting order with the same (non-zero) owner.  The incoming
@@ -66,8 +75,9 @@ enum class RejectReason : std::uint8_t {
     UNKNOWN_ORDER,          // cancel/replace target is not live
     POST_ONLY_WOULD_CROSS,  // post-only order would have taken liquidity
     INVALID_DISPLAY_QUANTITY,  // iceberg display qty > qty, or on an order that cannot rest
+    INVALID_EXPIRE_TIME,    // GTD without a future expiry, or an expiry on a non-GTD order
 };
-inline constexpr std::size_t kRejectReasonCount = 8;
+inline constexpr std::size_t kRejectReasonCount = 9;
 
 constexpr Side opposite(Side s) noexcept {
     return s == Side::BUY ? Side::SELL : Side::BUY;
@@ -75,6 +85,11 @@ constexpr Side opposite(Side s) noexcept {
 
 constexpr bool isStop(OrderType t) noexcept {
     return t == OrderType::STOP_MARKET || t == OrderType::STOP_LIMIT;
+}
+
+// Administrative events carry no order and are never rejected for order reasons.
+constexpr bool isAdmin(OrderType t) noexcept {
+    return t == OrderType::EXPIRE;
 }
 
 constexpr std::string_view toString(Side s) noexcept {
@@ -89,6 +104,7 @@ constexpr std::string_view toString(OrderType t) noexcept {
         case OrderType::REPLACE:     return "REPLACE";
         case OrderType::STOP_MARKET: return "STOP_MARKET";
         case OrderType::STOP_LIMIT:  return "STOP_LIMIT";
+        case OrderType::EXPIRE:      return "EXPIRE";
     }
     return "?";
 }
@@ -99,6 +115,7 @@ constexpr std::string_view toString(TimeInForce t) noexcept {
         case TimeInForce::IOC:       return "IOC";
         case TimeInForce::FOK:       return "FOK";
         case TimeInForce::POST_ONLY: return "POST_ONLY";
+        case TimeInForce::GTD:       return "GTD";
     }
     return "?";
 }
@@ -134,6 +151,7 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::UNKNOWN_ORDER:         return "UNKNOWN_ORDER";
         case RejectReason::POST_ONLY_WOULD_CROSS: return "POST_ONLY_WOULD_CROSS";
         case RejectReason::INVALID_DISPLAY_QUANTITY: return "INVALID_DISPLAY_QUANTITY";
+        case RejectReason::INVALID_EXPIRE_TIME:      return "INVALID_EXPIRE_TIME";
     }
     return "?";
 }
@@ -241,8 +259,9 @@ struct TOBUpdate {
     Qty       best_ask_qty{0};     // aggregate qty at the best ask
 };
 
-// A resting order removed by the book itself rather than by its owner: today,
-// by self-trade prevention.  `qty` is the open quantity removed (incl. hidden).
+// A working order removed by the book itself rather than by its owner: by
+// self-trade prevention, or because its GTD expiry passed.  `qty` is the open
+// quantity removed (incl. hidden).
 struct EngineCancel {
     OrderId order_id{0};
     Qty     qty{0};
@@ -280,9 +299,14 @@ using CancelSpan = Span<EngineCancel>;
 //
 // `trades` contains every execution caused by the call, including those of
 // stop orders it triggered; `stp_cancels` lists resting orders that
-// self-trade prevention removed.  Both point into buffers owned by the book and
-// are valid until the next mutating call on the same book; copy them out if
-// you need them longer.
+// self-trade prevention removed; `expired` lists GTD orders whose expiry had
+// passed when the event arrived.  Expiry runs first, before the event itself
+// is applied (so an expired order never trades), and is reported even when
+// the event is then rejected.  All three point into buffers owned by the book
+// and are valid until the next mutating call on the same book; copy them out
+// if you need them longer.
+//
+// Administrative events (EXPIRE) report status ACTIVE.
 struct MatchResult {
     OrderStatus  status{OrderStatus::ACTIVE};   // final state of the submitted order
     RejectReason reject_reason{RejectReason::NONE};
@@ -290,6 +314,7 @@ struct MatchResult {
     Qty          leaves_qty{0};                 // qty still working, incl. iceberg reserve
     TradeSpan    trades;
     CancelSpan   stp_cancels;
+    CancelSpan   expired;                       // GTD orders expired by this event's time
     bool         tob_changed{false};            // best bid/ask price or qty changed
 
     [[nodiscard]] bool accepted() const noexcept { return status != OrderStatus::REJECTED; }

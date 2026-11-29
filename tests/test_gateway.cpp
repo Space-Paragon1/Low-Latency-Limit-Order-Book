@@ -5,6 +5,7 @@
 #include "lob/net/Gateway.h"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <thread>
@@ -112,6 +113,12 @@ TEST(protocol_messages_round_trip) {
     ASSERT_EQ(back.tif, TimeInForce::POST_ONLY);
     ASSERT_EQ(back.stp, StpMode::CANCEL_BOTH);
     ASSERT_EQ(back.display_qty, 50u);
+    n.tif         = TimeInForce::GTD;
+    n.expire_time = 1'700'000'000'000'000'000ULL;
+    encode(n, buf);
+    ASSERT_TRUE(decode(buf, NewOrder::kSize, back));
+    ASSERT_EQ(back.tif, TimeInForce::GTD);
+    ASSERT_EQ(back.expire_time, n.expire_time);
     ASSERT_EQ(encode(Executed{}, buf), Executed::kSize);
     ASSERT_EQ(encode(MdTob{}, buf), MdTob::kSize);
     ASSERT_EQ(encode(Logon{}, buf), Logon::kSize);
@@ -247,6 +254,32 @@ TEST(gateway_iceberg_shows_only_display_quantity) {
     expect<Accepted>(c);
     const auto q = h.nextMd<MdTob>();
     ASSERT_EQ(q.ask_qty, 100u);
+}
+
+TEST(gateway_expires_gtd_orders_on_its_own_timer) {
+    Harness h;
+    auto    c = h.connect();
+    const auto now = static_cast<Timestamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::system_clock::now().time_since_epoch())
+                                                .count());
+    NewOrder m    = limit(1, Side::BUY, 9900, 40, TimeInForce::GTD);
+    m.expire_time = now + 150'000'000;   // 150 ms
+    c.send(m);
+    expect<Accepted>(c);
+    ASSERT_EQ(h.nextMd<MdTob>().bid_qty, 40u);
+    // No further traffic from the client: the gateway's timer expires it.
+    const auto gone = expect<Cancelled>(c);
+    ASSERT_EQ(gone.cl_ord_id, 1u);
+    ASSERT_EQ(gone.qty, 40u);
+    ASSERT_TRUE(gone.reason == CancelReason::EXPIRED);
+    ASSERT_EQ(h.nextMd<MdTob>().bid_qty, 0u);
+    // A GTD order whose expiry has already passed is rejected.
+    m.cl_ord_id   = 2;
+    m.expire_time = now;
+    c.send(m);
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::INVALID_EXPIRE_TIME);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().expired, 1u);
 }
 
 TEST(gateway_cancels_orders_on_disconnect) {

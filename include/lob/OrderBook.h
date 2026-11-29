@@ -25,6 +25,7 @@ struct OrderInfo {
     Qty         hidden_qty{0};            // iceberg reserve not yet displayed
     Qty         display_qty{0};           // iceberg peak size; 0 = not an iceberg
     Timestamp   timestamp{0};             // time of entry (kept across priority-preserving replaces)
+    Timestamp   expire_time{0};           // GTD only
     OwnerId     owner{0};
     StpMode     stp{StpMode::NONE};
 
@@ -32,7 +33,8 @@ struct OrderInfo {
         return a.id == b.id && a.side == b.side && a.type == b.type && a.tif == b.tif &&
                a.price == b.price && a.limit_price == b.limit_price && a.qty == b.qty &&
                a.hidden_qty == b.hidden_qty && a.display_qty == b.display_qty &&
-               a.timestamp == b.timestamp && a.owner == b.owner && a.stp == b.stp;
+               a.timestamp == b.timestamp && a.expire_time == b.expire_time &&
+               a.owner == b.owner && a.stp == b.stp;
     }
     friend bool operator!=(const OrderInfo& a, const OrderInfo& b) noexcept { return !(a == b); }
 };
@@ -84,6 +86,13 @@ struct DepthLevel {
 // than NONE meets a resting order with the same owner, the resting order and/or
 // the aggressor's remainder is cancelled instead of trading (see StpMode).
 // Cancelled resting orders are reported in MatchResult::stp_cancels.
+//
+// Good-till-date: a LIMIT with tif GTD and expire_time > its timestamp rests
+// like GTC until time reaches expire_time.  The book has no clock: every
+// mutation first removes the GTD orders due at its event timestamp (in order
+// of expiry time, then order id) and reports them in MatchResult::expired, so
+// an expired order never trades.  expire(now) does only that (an EXPIRE
+// event), for timers.  Event timestamps are expected to be non-decreasing.
 class OrderBook {
 public:
     explicit OrderBook(Symbol symbol, std::size_t expected_orders = 1024);
@@ -99,8 +108,9 @@ public:
     MatchResult addLimit (const OrderEvent& event);
     MatchResult addMarket(const OrderEvent& event);
     MatchResult addStop  (const OrderEvent& event);   // STOP_MARKET or STOP_LIMIT
-    MatchResult cancel   (OrderId id);                // resting order or pending stop
+    MatchResult cancel   (OrderId id, Timestamp now = 0);   // resting order or pending stop
     MatchResult replace  (const OrderEvent& event);
+    MatchResult expire   (Timestamp now);             // remove GTD orders due at `now`
 
     // ── Top of book ───────────────────────────────────────────────────────────
     [[nodiscard]] bool  hasBid()       const noexcept { return !bids_.empty(); }
@@ -119,6 +129,14 @@ public:
 
     // Price of the most recent trade; 0 before the first trade.
     [[nodiscard]] Price lastTradePrice() const noexcept { return last_trade_price_; }
+
+    // Earliest scheduled GTD expiry, 0 if none.  May be earlier than any live
+    // GTD order: entries for orders that already left the book are discarded
+    // lazily, by the next mutation at or after that time.
+    [[nodiscard]] Timestamp nextExpiry() const noexcept {
+        return expiry_heap_.empty() ? 0 : expiry_heap_.front().at;
+    }
+    [[nodiscard]] std::size_t gtdCount() const noexcept { return gtd_.size(); }
 
     // ── Inspection ────────────────────────────────────────────────────────────
     [[nodiscard]] const Symbol& symbol()           const noexcept { return symbol_; }
@@ -177,6 +195,7 @@ private:
         OwnerId     owner;
         StpMode     stp;
         Timestamp   ts;
+        Timestamp   expire;    // GTD expiry; 0 otherwise
         bool        limited;   // limit (true) or market (false)
         bool        killed;    // set by match(): STP cancelled the remainder
     };
@@ -184,11 +203,23 @@ private:
         Qty peak;      // size of each displayed slice
         Qty reserve;   // quantity not yet displayed (> 0 while tracked)
     };
+    struct Gtd {
+        Timestamp at;   // expiry of a resting GTD order
+    };
+    // Min-heap entry.  Stale entries (the order left, or the id now names a
+    // different order) are skipped when they reach the top: an entry is live
+    // only while gtd_ maps its id to the same expiry.
+    struct Expiry {
+        Timestamp at;
+        OrderId   id;
+        bool operator>(const Expiry& o) const noexcept { return at != o.at ? at > o.at : id > o.id; }
+    };
 
     [[nodiscard]] RejectReason checkNewOrder(OrderId id, Qty qty) const noexcept;
     [[nodiscard]] bool         wouldCross(Side side, Price price) const noexcept;
     [[nodiscard]] bool         canFill(const Aggressor& a) const noexcept;
     [[nodiscard]] Qty          reserveOf(const detail::OrderNode* n) const noexcept;
+    [[nodiscard]] Timestamp    expiryOf(const detail::OrderNode* n) const noexcept;
     [[nodiscard]] OrderInfo    infoOf(const detail::OrderNode* n) const noexcept;
 
     void execute     (Aggressor& a, MatchResult& r);
@@ -196,6 +227,14 @@ private:
     void rest        (const Aggressor& a, Qty remaining);
     void removeNode  (detail::OrderNode* n) noexcept;
     void dropIceberg (detail::OrderNode* n) noexcept;   // forget reserve (cancel paths)
+    void scheduleGtd (OrderId id, Timestamp at);
+    void dropGtd     (OrderId id) noexcept;
+    // Fast inline check (one compare when nothing is due); the work is out of line.
+    void expireDue   (Timestamp now) {
+        if (!expiry_heap_.empty() && expiry_heap_.front().at <= now) expireDueSlow(now);
+    }
+    void expireDueSlow(Timestamp now);
+    void compactExpiries();
     bool replenish   (detail::OrderNode* n) noexcept;   // next slice; false if no reserve
     void stpCancel   (detail::OrderNode* n);            // unlink + record; leaves level in place
     void recordTrade (Price px) noexcept;
@@ -217,9 +256,13 @@ private:
     detail::ObjectPool<detail::PriceLevel> level_pool_;
     detail::OrderIdMap<Iceberg*>           icebergs_;   // resting orders with reserve > 0
     detail::ObjectPool<Iceberg>            iceberg_pool_;
+    detail::OrderIdMap<Gtd*>               gtd_;        // resting GTD orders
+    detail::ObjectPool<Gtd>                gtd_pool_;
+    std::vector<Expiry>                    expiry_heap_;   // min-heap on (at, id)
 
     std::vector<Trade>             trades_;    // per-operation output buffer (capacity reused)
     std::vector<EngineCancel>      cancels_;   // per-operation STP cancels
+    std::vector<EngineCancel>      expired_;   // per-operation GTD expiries
     std::vector<detail::OrderNode> elected_;   // scratch: stops released this round
 
     std::size_t pending_stops_{0};

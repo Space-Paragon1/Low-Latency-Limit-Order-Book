@@ -69,13 +69,13 @@ void encodeEvent(const OrderEvent& ev, unsigned char* p) noexcept {
     storeLE(p + 72, ev.new_order_id);
     storeLE(p + 80, ev.new_price);
     storeLE(p + 88, ev.new_qty);
-    std::memset(p + 96, 0, 8);   // reserved
+    storeLE(p + 96, ev.expire_time);
 }
 
 bool decodeEvent(const unsigned char* p, OrderEvent& ev) noexcept {
-    if (p[24] > static_cast<unsigned char>(OrderType::STOP_LIMIT)) return false;
+    if (p[24] > static_cast<unsigned char>(kLastOrderType)) return false;
     if (p[25] > static_cast<unsigned char>(Side::SELL)) return false;
-    if (p[26] > static_cast<unsigned char>(TimeInForce::POST_ONLY)) return false;
+    if (p[26] > static_cast<unsigned char>(kLastTimeInForce)) return false;
     if (p[27] > static_cast<unsigned char>(StpMode::CANCEL_BOTH)) return false;
     std::size_t len = 0;
     while (len < Symbol::kMaxLength && p[8 + len] != 0) ++len;
@@ -99,6 +99,7 @@ bool decodeEvent(const unsigned char* p, OrderEvent& ev) noexcept {
     ev.new_order_id = loadLE<OrderId>(p + 72);
     ev.new_price    = loadLE<Price>(p + 80);
     ev.new_qty      = loadLE<Qty>(p + 88);
+    ev.expire_time  = loadLE<Timestamp>(p + 96);
     return true;
 }
 

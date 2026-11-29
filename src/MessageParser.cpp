@@ -46,9 +46,10 @@ bool parseSide(std::string_view s, Side& out) noexcept {
 }
 
 bool parseType(std::string_view s, OrderType& out) noexcept {
-    constexpr std::array<OrderType, 6> all = {OrderType::LIMIT,  OrderType::MARKET,
+    constexpr std::array<OrderType, 7> all = {OrderType::LIMIT,  OrderType::MARKET,
                                               OrderType::CANCEL, OrderType::REPLACE,
-                                              OrderType::STOP_MARKET, OrderType::STOP_LIMIT};
+                                              OrderType::STOP_MARKET, OrderType::STOP_LIMIT,
+                                              OrderType::EXPIRE};
     for (const OrderType t : all) {
         if (iequals(s, toString(t))) {
             out = t;
@@ -59,8 +60,9 @@ bool parseType(std::string_view s, OrderType& out) noexcept {
 }
 
 bool parseTif(std::string_view s, TimeInForce& out) noexcept {
-    constexpr std::array<TimeInForce, 4> all = {TimeInForce::GTC, TimeInForce::IOC,
-                                                TimeInForce::FOK, TimeInForce::POST_ONLY};
+    constexpr std::array<TimeInForce, 5> all = {TimeInForce::GTC, TimeInForce::IOC,
+                                                TimeInForce::FOK, TimeInForce::POST_ONLY,
+                                                TimeInForce::GTD};
     for (const TimeInForce t : all) {
         if (iequals(s, toString(t))) {
             out = t;
@@ -162,7 +164,9 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
         if (comma == std::string_view::npos) break;
         start = comma + 1;
     }
-    if (n < 7) return invalid("expected at least 7 fields");
+    OrderType  peek{};
+    const bool admin = parseType(f[2], peek) && isAdmin(peek);
+    if (n < 7 && !admin) return invalid("expected at least 7 fields");
 
     // Optional trailing key=value attributes follow the positional fields.
     const std::size_t total = n;
@@ -176,6 +180,10 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
     if (f[1].empty() || !Symbol::tryParse(f[1], ev.symbol))
         return invalid("invalid symbol (must be 1-16 characters)");
     if (!parseType(f[2], ev.type)) return invalid("unknown order type");
+    if (isAdmin(ev.type)) {
+        if (total != 3) return invalid("administrative events take exactly 3 fields");
+        return r;
+    }
     if (!parseUnsigned(f[3], ev.order_id)) return invalid("invalid order id");
 
     auto side = [&]() { return parseSide(f[4], ev.side); };
@@ -224,6 +232,8 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
             if (!qty())                       return invalid("invalid quantity");
             if (!price_at(7, ev.limit_price)) return invalid("invalid limit price");
             break;
+        case OrderType::EXPIRE:
+            break;   // handled above
     }
 
     if (total > n && (ev.type == OrderType::CANCEL || ev.type == OrderType::REPLACE))
@@ -238,6 +248,8 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
             if (!parseUnsigned(val, ev.owner)) return invalid("invalid owner");
         } else if (iequals(key, "STP")) {
             if (!parseStp(val, ev.stp)) return invalid("invalid stp mode");
+        } else if (iequals(key, "EXPIRE")) {
+            if (!parseUnsigned(val, ev.expire_time)) return invalid("invalid expire time");
         } else {
             return invalid("unknown order attribute");
         }

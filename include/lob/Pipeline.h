@@ -21,6 +21,7 @@ struct ExecReport {
     Qty           leaves_qty{0};
     std::uint32_t trades{0};        // trades this event caused (incl. triggered stops)
     std::uint32_t stp_cancels{0};
+    std::uint32_t expired{0};       // GTD orders this event's time expired
     OrderType     type{OrderType::LIMIT};
     OrderStatus   status{OrderStatus::ACTIVE};
     RejectReason  reject_reason{RejectReason::NONE};

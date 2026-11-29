@@ -31,8 +31,8 @@ public:
     void setTOBHandler  (TOBHandler   h) { tob_handler_   = std::move(h); }
 
     // Processes one event.  A CANCEL or REPLACE for a symbol with no book is
-    // rejected with UNKNOWN_ORDER.  The returned trades view is valid until
-    // the next event for the same symbol.
+    // rejected with UNKNOWN_ORDER; an EXPIRE for one is a no-op.  The returned
+    // trades view is valid until the next event for the same symbol.
     MatchResult processEvent(const OrderEvent& event);
 
     [[nodiscard]] OrderBook*       getBook(const Symbol& symbol) noexcept;
@@ -43,6 +43,12 @@ public:
     }
     OrderBook&                     getOrCreateBook(const Symbol& symbol);
     [[nodiscard]] std::size_t      bookCount() const noexcept { return books_.size(); }
+
+    // Earliest scheduled GTD expiry across all books (0 if none), and the
+    // books with an expiry due at `now`, sorted by symbol.  For timers that
+    // feed EXPIRE events; see OrderBook::nextExpiry().
+    [[nodiscard]] Timestamp           nextExpiry() const noexcept;
+    [[nodiscard]] std::vector<Symbol> booksWithExpiryDue(Timestamp now) const;
 
     // Every book's full state, sorted by symbol (deterministic).
     [[nodiscard]] std::vector<BookState> exportState() const;

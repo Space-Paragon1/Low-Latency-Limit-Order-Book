@@ -52,6 +52,26 @@ void MatchingEngine::restoreBook(const BookState& state) {
     books_.emplace(state.symbol, std::move(book));
 }
 
+Timestamp MatchingEngine::nextExpiry() const noexcept {
+    Timestamp next = 0;
+    for (const auto& [sym, book] : books_) {
+        const Timestamp t = book->nextExpiry();
+        if (t != 0 && (next == 0 || t < next)) next = t;
+    }
+    return next;
+}
+
+std::vector<Symbol> MatchingEngine::booksWithExpiryDue(Timestamp now) const {
+    std::vector<Symbol> out;
+    for (const auto& [sym, book] : books_) {
+        const Timestamp t = book->nextExpiry();
+        if (t != 0 && t <= now) out.push_back(sym);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const Symbol& a, const Symbol& b) { return a.view() < b.view(); });
+    return out;
+}
+
 void MatchingEngine::clear() noexcept {
     books_.clear();
     cached_book_   = nullptr;
@@ -61,6 +81,7 @@ void MatchingEngine::clear() noexcept {
 MatchResult MatchingEngine::processEvent(const OrderEvent& event) {
     OrderBook* book = getBook(event.symbol);
     if (book == nullptr) {
+        if (event.type == OrderType::EXPIRE) return MatchResult{};   // nothing can expire
         if (event.type == OrderType::CANCEL || event.type == OrderType::REPLACE) {
             MatchResult r;
             r.status        = OrderStatus::REJECTED;

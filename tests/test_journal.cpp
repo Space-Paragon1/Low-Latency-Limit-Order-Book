@@ -104,7 +104,9 @@ TEST(event_codec_round_trips_every_field) {
     extreme.new_order_id = 77;
     extreme.new_price    = -5;
     extreme.new_qty      = 88;
+    extreme.expire_time  = ~Timestamp{0} - 1;
     events.push_back(extreme);
+    events.push_back(OrderEvent::expire(99, Symbol("AAA")));
     unsigned char buf[kEncodedEventSize];
     for (const OrderEvent& ev : events) {
         encodeEvent(ev, buf);
@@ -116,6 +118,8 @@ TEST(event_codec_round_trips_every_field) {
         ASSERT_EQ(back.symbol, ev.symbol);
         ASSERT_EQ(back.owner, ev.owner);
         ASSERT_EQ(back.display_qty, ev.display_qty);
+        ASSERT_EQ(back.expire_time, ev.expire_time);
+        ASSERT_EQ(back.type, ev.type);
     }
 }
 
@@ -260,6 +264,7 @@ TEST(book_state_round_trip_preserves_priority_icebergs_and_stops) {
     book.addLimit(th::buy(10, 10000, 1));   // last trade 10000
     book.addStop(th::stopLmt(5, Side::BUY, 10200, 10250, 4));
     book.addStop(th::stopMkt(6, Side::SELL, 9800, 3));
+    book.addLimit(th::buy(7, 9700, 2).withExpiry(500));
     const BookState st   = book.exportState();
     OrderBook       copy = OrderBook::fromState(st);
     ASSERT_VALID(copy);
@@ -267,6 +272,8 @@ TEST(book_state_round_trip_preserves_priority_icebergs_and_stops) {
     ASSERT_EQ(copy.lastTradePrice(), 10000);
     ASSERT_EQ(copy.pendingStopCount(), 2u);
     ASSERT_EQ(copy.hiddenQty(Side::SELL), 90u);
+    ASSERT_EQ(copy.gtdCount(), 1u);
+    ASSERT_EQ(copy.nextExpiry(), 500u);
     // Identical behaviour afterwards, including queue position.
     const auto a = book.addLimit(th::buy(20, 10100, 30));
     const auto b = copy.addLimit(th::buy(20, 10100, 30));
@@ -295,6 +302,8 @@ TEST(book_state_import_rejects_inconsistent_state) {
     ASSERT_TRUE(bad([](BookState& s) { s.orders[1].display_qty = 1; }));             // slice > peak
     ASSERT_TRUE(bad([](BookState& s) { s.orders[0].type = OrderType::MARKET; }));    // cannot rest
     ASSERT_TRUE(bad([](BookState& s) { s.orders[0].display_qty = 3; }));             // peak w/o reserve
+    ASSERT_TRUE(bad([](BookState& s) { s.orders[0].tif = TimeInForce::GTD; }));      // GTD w/o expiry
+    ASSERT_TRUE(bad([](BookState& s) { s.orders[0].expire_time = 9; }));             // expiry w/o GTD
     ASSERT_FALSE(bad([](BookState&) {}));
 }
 

@@ -29,7 +29,7 @@ constexpr char          kMagic[8]   = {'L', 'O', 'B', 'S', 'N', 'A', 'P', '1'};
 constexpr std::uint32_t kVersion    = 1;
 constexpr std::size_t   kHeaderSize = 24;
 constexpr std::size_t   kBookHeader = 32;
-constexpr std::size_t   kOrderSize  = 64;
+constexpr std::size_t   kOrderSize  = 72;
 
 template <class T>
 void put(std::vector<unsigned char>& b, T v) {
@@ -73,6 +73,7 @@ void writeSnapshot(const Snapshot& snap, const std::string& path) {
             put(b, o.hidden_qty);
             put(b, o.display_qty);
             put(b, o.timestamp);
+            put(b, o.expire_time);
         }
     }
     put(b, crc32c(b.data(), b.size()));
@@ -127,7 +128,7 @@ Snapshot readSnapshot(const std::string& path) {
         for (std::uint64_t k = 0; k < n; ++k, pos += kOrderSize) {
             const unsigned char* p = b.data() + pos;
             if (p[8] > 1 || p[9] > static_cast<unsigned char>(OrderType::STOP_LIMIT) ||
-                p[10] > static_cast<unsigned char>(TimeInForce::POST_ONLY) ||
+                p[10] > static_cast<unsigned char>(kLastTimeInForce) ||
                 p[11] > static_cast<unsigned char>(StpMode::CANCEL_BOTH))
                 corrupt(path, "bad enum in order record");
             OrderInfo o;
@@ -143,6 +144,7 @@ Snapshot readSnapshot(const std::string& path) {
             o.hidden_qty  = loadLE<Qty>(p + 40);
             o.display_qty = loadLE<Qty>(p + 48);
             o.timestamp   = loadLE<Timestamp>(p + 56);
+            o.expire_time = loadLE<Timestamp>(p + 64);
             st.orders.push_back(o);
         }
         snap.books.push_back(std::move(st));

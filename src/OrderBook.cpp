@@ -1,6 +1,7 @@
 #include "lob/OrderBook.h"
 
 #include <algorithm>
+#include <functional>
 #include <stdexcept>
 
 namespace lob {
@@ -18,6 +19,7 @@ constexpr bool reaches(Side aggressor, Price limit, Price resting) noexcept {
 constexpr std::size_t kOrderChunk   = 4096;   // growth increment once the reservation is used up
 constexpr std::size_t kLevelChunk   = 1024;
 constexpr std::size_t kIcebergChunk = 256;
+constexpr std::size_t kGtdChunk     = 256;
 
 }  // namespace
 
@@ -27,11 +29,15 @@ OrderBook::OrderBook(Symbol symbol, std::size_t expected_orders)
       order_pool_(kOrderChunk),
       level_pool_(kLevelChunk),
       icebergs_(16),
-      iceberg_pool_(kIcebergChunk) {
+      iceberg_pool_(kIcebergChunk),
+      gtd_(16),
+      gtd_pool_(kGtdChunk) {
     order_pool_.reserve(expected_orders);
     trades_.reserve(256);
     cancels_.reserve(16);
+    expired_.reserve(16);
     elected_.reserve(64);
+    expiry_heap_.reserve(64);
 }
 
 // ─── Per-operation bookkeeping ────────────────────────────────────────────────
@@ -54,12 +60,14 @@ OrderBook::Top OrderBook::top() const noexcept {
 void OrderBook::beginOp() noexcept {
     trades_.clear();
     cancels_.clear();
+    expired_.clear();
     round_traded_ = false;
 }
 
 MatchResult OrderBook::finish(MatchResult r, const Top& before) noexcept {
     r.trades      = TradeSpan(trades_.data(), trades_.size());
     r.stp_cancels = CancelSpan(cancels_.data(), cancels_.size());
+    r.expired     = CancelSpan(expired_.data(), expired_.size());
     r.tob_changed = !(top() == before);
     return r;
 }
@@ -88,6 +96,12 @@ Qty OrderBook::reserveOf(const OrderNode* n) const noexcept {
     if (n->level->hidden_qty == 0) return 0;
     const Iceberg* ice = icebergs_.find(n->id);
     return ice != nullptr ? ice->reserve : 0;
+}
+
+Timestamp OrderBook::expiryOf(const OrderNode* n) const noexcept {
+    if (n->tif != TimeInForce::GTD) return 0;
+    const Gtd* g = gtd_.find(n->id);
+    return g != nullptr ? g->at : 0;
 }
 
 // Would a fill-or-kill aggressor fill completely?  Mirrors match() exactly,
@@ -175,6 +189,7 @@ bool OrderBook::replenish(OrderNode* n) noexcept {
 void OrderBook::stpCancel(OrderNode* n) {
     cancels_.push_back(EngineCancel{n->id, n->qty + reserveOf(n)});
     dropIceberg(n);
+    if (n->tif == TimeInForce::GTD) dropGtd(n->id);
     n->level->unlink(n);
     orders_.erase(n->id);
     order_pool_.release(n);
@@ -227,6 +242,7 @@ Qty OrderBook::match(Ladder& book, Aggressor& a) {
             lvl->total_qty -= fill;
             if (resting->qty == 0 && !(lvl->hidden_qty != 0 && replenish(resting))) {
                 lvl->unlink(resting);
+                if (resting->tif == TimeInForce::GTD) dropGtd(resting->id);
                 orders_.erase(resting->id);
                 order_pool_.release(resting);
             }
@@ -265,11 +281,57 @@ void OrderBook::rest(const Aggressor& a, Qty remaining) {
         icebergs_.insert(a.id, ice);
         lvl->hidden_qty += ice->reserve;
     }
+    if (a.tif == TimeInForce::GTD) scheduleGtd(a.id, a.expire);
+}
+
+// ─── Good-till-date ───────────────────────────────────────────────────────────
+
+void OrderBook::scheduleGtd(OrderId id, Timestamp at) {
+    Gtd* g = gtd_pool_.acquire();
+    g->at  = at;
+    gtd_.insert(id, g);
+    expiry_heap_.push_back(Expiry{at, id});
+    std::push_heap(expiry_heap_.begin(), expiry_heap_.end(), std::greater<>{});
+    // Cancelled and filled GTD orders leave stale entries behind; keep them
+    // from piling up when expiries are far in the future.
+    if (expiry_heap_.size() > 2 * gtd_.size() + 64) compactExpiries();
+}
+
+void OrderBook::dropGtd(OrderId id) noexcept {
+    Gtd* g = gtd_.find(id);
+    if (g == nullptr) return;
+    gtd_.erase(id);
+    gtd_pool_.release(g);
+}
+
+void OrderBook::compactExpiries() {
+    const auto stale = [this](const Expiry& e) {
+        const Gtd* g = gtd_.find(e.id);
+        return g == nullptr || g->at != e.at;
+    };
+    expiry_heap_.erase(std::remove_if(expiry_heap_.begin(), expiry_heap_.end(), stale),
+                       expiry_heap_.end());
+    std::make_heap(expiry_heap_.begin(), expiry_heap_.end(), std::greater<>{});
+}
+
+// Removes every GTD order due at `now`, earliest expiry first (then lowest id).
+void OrderBook::expireDueSlow(Timestamp now) {
+    while (!expiry_heap_.empty() && expiry_heap_.front().at <= now) {
+        const Expiry e = expiry_heap_.front();
+        std::pop_heap(expiry_heap_.begin(), expiry_heap_.end(), std::greater<>{});
+        expiry_heap_.pop_back();
+        const Gtd* g = gtd_.find(e.id);
+        if (g == nullptr || g->at != e.at) continue;   // stale entry
+        OrderNode* n = orders_.find(e.id);
+        expired_.push_back(EngineCancel{n->id, n->qty + reserveOf(n)});
+        removeNode(n);   // also drops the GTD entry and any iceberg reserve
+    }
 }
 
 void OrderBook::removeNode(OrderNode* n) noexcept {
     PriceLevel* lvl = n->level;
     if (!isStop(n->type)) dropIceberg(n);
+    if (n->tif == TimeInForce::GTD) dropGtd(n->id);
     lvl->unlink(n);
     if (lvl->empty()) {
         if (isStop(n->type)) {
@@ -341,7 +403,7 @@ void OrderBook::collectStops(Ladder& stops, Elected elected) {
 
 void OrderBook::releaseStop(const OrderNode& stop, Timestamp ts, MatchResult& r) {
     Aggressor a{stop.id,  stop.side, stop.limit_price, stop.qty, 0,
-                TimeInForce::GTC, stop.owner, stop.stp, ts,
+                TimeInForce::GTC, stop.owner, stop.stp, ts, 0,
                 stop.type == OrderType::STOP_LIMIT, false};
     execute(a, r);
 }
@@ -371,10 +433,11 @@ MatchResult OrderBook::apply(const OrderEvent& ev) {
     switch (ev.type) {
         case OrderType::LIMIT:       return addLimit(ev);
         case OrderType::MARKET:      return addMarket(ev);
-        case OrderType::CANCEL:      return cancel(ev.order_id);
+        case OrderType::CANCEL:      return cancel(ev.order_id, ev.timestamp);
         case OrderType::REPLACE:     return replace(ev);
         case OrderType::STOP_MARKET:
         case OrderType::STOP_LIMIT:  return addStop(ev);
+        case OrderType::EXPIRE:      return expire(ev.timestamp);
     }
     beginOp();   // unreachable for valid enum values
     return reject(RejectReason::NONE, top());
@@ -383,15 +446,18 @@ MatchResult OrderBook::apply(const OrderEvent& ev) {
 MatchResult OrderBook::addLimit(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
+    expireDue(ev.timestamp);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (ev.price <= 0) return reject(RejectReason::INVALID_PRICE, before);
+    if (ev.tif == TimeInForce::GTD ? ev.expire_time <= ev.timestamp : ev.expire_time != 0)
+        return reject(RejectReason::INVALID_EXPIRE_TIME, before);
     if (ev.display_qty != 0 && (ev.display_qty > ev.qty || ev.tif == TimeInForce::IOC ||
                                 ev.tif == TimeInForce::FOK))
         return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
-    Aggressor a{ev.order_id, ev.side, ev.price, ev.qty, ev.display_qty, ev.tif,
-                ev.owner,    ev.stp,  ev.timestamp, true, false};
+    Aggressor a{ev.order_id, ev.side, ev.price,     ev.qty,         ev.display_qty, ev.tif,
+                ev.owner,    ev.stp,  ev.timestamp, ev.expire_time, true,           false};
     MatchResult r;
     execute(a, r);
     runStops(ev.timestamp);
@@ -401,12 +467,15 @@ MatchResult OrderBook::addLimit(const OrderEvent& ev) {
 MatchResult OrderBook::addMarket(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
+    expireDue(ev.timestamp);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
-    if (ev.tif == TimeInForce::POST_ONLY) return reject(RejectReason::INVALID_TIME_IN_FORCE, before);
+    if (ev.tif == TimeInForce::POST_ONLY || ev.tif == TimeInForce::GTD)
+        return reject(RejectReason::INVALID_TIME_IN_FORCE, before);
+    if (ev.expire_time != 0) return reject(RejectReason::INVALID_EXPIRE_TIME, before);
     if (ev.display_qty != 0) return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
-    Aggressor a{ev.order_id, ev.side, 0, ev.qty, 0, ev.tif, ev.owner, ev.stp, ev.timestamp,
+    Aggressor a{ev.order_id, ev.side, 0, ev.qty, 0, ev.tif, ev.owner, ev.stp, ev.timestamp, 0,
                 false, false};
     MatchResult r;
     execute(a, r);
@@ -417,11 +486,14 @@ MatchResult OrderBook::addMarket(const OrderEvent& ev) {
 MatchResult OrderBook::addStop(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
+    expireDue(ev.timestamp);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (ev.price <= 0) return reject(RejectReason::INVALID_PRICE, before);
     if (ev.type == OrderType::STOP_LIMIT && ev.limit_price <= 0)
         return reject(RejectReason::INVALID_PRICE, before);
+    if (ev.tif == TimeInForce::GTD) return reject(RejectReason::INVALID_TIME_IN_FORCE, before);
+    if (ev.expire_time != 0) return reject(RejectReason::INVALID_EXPIRE_TIME, before);
     if (ev.display_qty != 0) return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
     OrderNode stop;
@@ -459,9 +531,10 @@ MatchResult OrderBook::addStop(const OrderEvent& ev) {
     return finish(r, before);
 }
 
-MatchResult OrderBook::cancel(OrderId id) {
+MatchResult OrderBook::cancel(OrderId id, Timestamp now) {
     const Top before = top();
     beginOp();
+    expireDue(now);
     OrderNode* n = orders_.find(id);
     if (n == nullptr) return reject(RejectReason::UNKNOWN_ORDER, before);
     removeNode(n);
@@ -470,7 +543,14 @@ MatchResult OrderBook::cancel(OrderId id) {
     return finish(r, before);
 }
 
-// Cancel/replace of a resting limit order.  Side, time-in-force, owner, STP
+MatchResult OrderBook::expire(Timestamp now) {
+    const Top before = top();
+    beginOp();
+    expireDue(now);
+    return finish(MatchResult{}, before);
+}
+
+// Cancel/replace of a resting limit order.  Side, time-in-force, expiry, owner, STP
 // mode and iceberg peak are taken from the original order.  A replace that
 // keeps the price and does not increase the open quantity (shown + reserve) is
 // applied in place and keeps time priority (as on most exchanges), trimming
@@ -481,6 +561,7 @@ MatchResult OrderBook::cancel(OrderId id) {
 MatchResult OrderBook::replace(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
+    expireDue(ev.timestamp);
     OrderNode* n = orders_.find(ev.order_id);
     if (n == nullptr || n->type != OrderType::LIMIT) return reject(RejectReason::UNKNOWN_ORDER, before);
     if (ev.new_qty == 0)    return reject(RejectReason::INVALID_QUANTITY, before);
@@ -510,21 +591,24 @@ MatchResult OrderBook::replace(const OrderEvent& ev) {
             }
         }
         if (new_id != n->id) {
+            const Timestamp at = expiryOf(n);
             orders_.erase(n->id);
             if (ice != nullptr) {
                 icebergs_.erase(n->id);
                 icebergs_.insert(new_id, ice);
             }
+            if (at != 0) dropGtd(n->id);
             n->id = new_id;
             orders_.insert(new_id, n);
+            if (at != 0) scheduleGtd(new_id, at);
         }
         r.status     = OrderStatus::ACTIVE;
         r.leaves_qty = ev.new_qty;
         return finish(r, before);
     }
 
-    Aggressor a{new_id,  n->side,  ev.new_price, ev.new_qty, ice != nullptr ? ice->peak : 0,
-                n->tif,  n->owner, n->stp,       ev.timestamp, true, false};
+    Aggressor a{new_id,  n->side,  ev.new_price, ev.new_qty,   ice != nullptr ? ice->peak : 0,
+                n->tif,  n->owner, n->stp,       ev.timestamp, expiryOf(n), true, false};
     if (a.tif == TimeInForce::POST_ONLY && wouldCross(a.side, a.limit))
         return reject(RejectReason::POST_ONLY_WOULD_CROSS, before);
 
@@ -568,6 +652,7 @@ OrderInfo OrderBook::infoOf(const OrderNode* n) const noexcept {
     info.hidden_qty  = ice != nullptr ? ice->reserve : 0;
     info.display_qty = ice != nullptr ? ice->peak : 0;
     info.timestamp   = n->timestamp;
+    info.expire_time = expiryOf(n);
     info.owner       = n->owner;
     info.stp         = n->stp;
     return info;
@@ -616,6 +701,8 @@ OrderBook OrderBook::fromState(const BookState& st, std::size_t expected_orders)
         if (o.hidden_qty != 0 && (o.display_qty == 0 || o.qty > o.display_qty))
             fail(o, "inconsistent iceberg (shown slice must be <= peak)");
         if (o.hidden_qty == 0 && o.display_qty != 0) fail(o, "iceberg peak without reserve");
+        if (o.tif == TimeInForce::GTD && (stop || o.expire_time == 0)) fail(o, "GTD needs a resting limit and an expiry");
+        if (o.tif != TimeInForce::GTD && o.expire_time != 0)           fail(o, "expiry on a non-GTD order");
 
         OrderNode* n   = b.order_pool_.acquire();
         n->id          = o.id;
@@ -641,6 +728,7 @@ OrderBook OrderBook::fromState(const BookState& st, std::size_t expected_orders)
             b.icebergs_.insert(o.id, ice);
             lvl->hidden_qty += o.hidden_qty;
         }
+        if (o.tif == TimeInForce::GTD) b.scheduleGtd(o.id, o.expire_time);
     }
     std::string err;
     if (!b.validate(&err)) throw std::invalid_argument("OrderBook::fromState: " + err);
@@ -668,6 +756,9 @@ bool OrderBook::validate(std::string* error) const {
     std::size_t stops    = 0;
     std::size_t levels   = 0;
     std::size_t icebergs = 0;
+    std::size_t gtds     = 0;
+    std::vector<Expiry> heap = expiry_heap_;
+    std::sort(heap.begin(), heap.end(), [](const Expiry& a, const Expiry& b) { return b > a; });
 
     auto check_ladder = [&](const auto& ladder, Side side, bool stop_ladder, const char* name) {
         for (std::size_t i = 0; i < ladder.size(); ++i) {
@@ -700,6 +791,17 @@ bool OrderBook::validate(std::string* error) const {
                     hidden += ice->reserve;
                     ++icebergs;
                 }
+                if (n->tif == TimeInForce::GTD) {
+                    const Gtd* g = gtd_.find(n->id);
+                    if (g == nullptr) { msg = who + ": GTD order without an expiry"; return false; }
+                    const Expiry key{g->at, n->id};
+                    if (!std::binary_search(heap.begin(), heap.end(), key,
+                                            [](const Expiry& a, const Expiry& b) { return b > a; })) {
+                        msg = who + ": GTD order not scheduled";
+                        return false;
+                    }
+                    ++gtds;
+                }
                 sum += n->qty;
                 ++count;
                 prev = n;
@@ -726,6 +828,8 @@ bool OrderBook::validate(std::string* error) const {
         else if (level_pool_.inUse() != levels)       msg = "price level pool leak";
         else if (icebergs != icebergs_.size())        msg = "iceberg table has orphaned entries";
         else if (iceberg_pool_.inUse() != icebergs)   msg = "iceberg pool leak";
+        else if (gtds != gtd_.size())                 msg = "GTD table has orphaned entries";
+        else if (gtd_pool_.inUse() != gtds)           msg = "GTD pool leak";
         else if (isCrossed())                         msg = "book is crossed";
     }
     if (msg.empty()) return true;

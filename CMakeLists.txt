@@ -139,6 +139,7 @@ if(LOB_BUILD_TESTS)
         tests/test_parser.cpp
         tests/test_engine.cpp
         tests/test_stp_iceberg.cpp
+        tests/test_market_rules.cpp
         tests/test_pipeline.cpp
         tests/test_journal.cpp
         tests/test_fuzz.cpp

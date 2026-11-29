@@ -114,8 +114,19 @@ struct Gateway::Impl {
         match_base = next_match_id;
         next_match_id += r.trades.size();
         stats.trades += r.trades.size();
+        reportExpired(r);   // expiry happened before the event itself
         publish(ev, r);
         return r;
+    }
+
+    // Feeds the engine an EXPIRE event for every book with a GTD expiry due.
+    void expireDue() {
+        const Timestamp next = engine.nextExpiry();
+        if (next == 0) return;
+        const Timestamp now = wallClockNs();
+        if (next > now) return;
+        for (const Symbol& sym : engine.booksWithExpiryDue(now)) apply(OrderEvent::expire(now, sym));
+        flushMd();
     }
 
     // ── Market data ─────────────────────────────────────────────────────────
@@ -234,13 +245,21 @@ struct Gateway::Impl {
             reportFill(t.aggressing_order_id, t, match_id, Liquidity::REMOVED, false);
             ++match_id;
         }
-        for (const EngineCancel& c : r.stp_cancels) {
-            const auto it = orders.find(c.order_id);
-            if (it == orders.end()) continue;
-            if (Session* s = sessionOf(it->second.session))
-                send(*s, Cancelled{it->second.cl_ord_id, c.qty, CancelReason::SELF_TRADE});
-            forget(c.order_id);
+        for (const EngineCancel& c : r.stp_cancels) engineCancelled(c, CancelReason::SELF_TRADE);
+    }
+
+    void reportExpired(const MatchResult& r) {
+        for (const EngineCancel& c : r.expired) {
+            engineCancelled(c, CancelReason::EXPIRED);
+            ++stats.expired;
         }
+    }
+
+    void engineCancelled(const EngineCancel& c, CancelReason why) {
+        const auto it = orders.find(c.order_id);
+        if (it == orders.end()) return;
+        if (Session* s = sessionOf(it->second.session)) send(*s, Cancelled{it->second.cl_ord_id, c.qty, why});
+        forget(c.order_id);
     }
 
     // After routing: either the aggressor rests (sync its leaves) or it is done.
@@ -275,6 +294,7 @@ struct Gateway::Impl {
                                ? OrderEvent::market(wallClockNs(), m.symbol, id, m.side, m.qty, m.tif)
                                : OrderEvent::limit(wallClockNs(), m.symbol, id, m.side, m.price, m.qty, m.tif);
         ev.display_qty = m.display_qty;
+        ev.expire_time = m.expire_time;
         ev.owner       = s.owner;
         ev.stp         = m.stp;
 
@@ -450,6 +470,7 @@ struct Gateway::Impl {
             }
             if (pfds[0].revents & POLLIN) acceptAll();
         }
+        expireDue();
         for (auto it = sessions.begin(); it != sessions.end();) {
             if (it->second->closing) {
                 closeSession(*it->second);

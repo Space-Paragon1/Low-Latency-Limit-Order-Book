@@ -37,11 +37,11 @@ it is covered by tests in CI.
 - [x] TCP order-entry gateway with a binary protocol, UDP market data, cancel-on-disconnect
 - [x] Gateway, pipeline and engine benchmarks
 - [x] Fix the failing gateway recovery test (off-by-one in the test's expected order id)
-- [ ] Commit the work, open a PR, and get CI green on all platforms
+- [x] Commit the work, open a PR, and get CI green on all platforms (PR #2)
 
 ## Milestone 3 — Market rules
 
-- [ ] **Good-till-date orders.** `GTD` time in force with an expiry time. Expired orders never trade: due orders are removed before every event on the book, and an `EXPIRE` event sweeps a book on a timer. Expiries are reported, journaled and snapshotted. *Done when:* the fuzz reference model covers GTD and the gateway reports `Cancelled(EXPIRED)`.
+- [x] **Good-till-date orders.** `GTD` time in force with an expiry time. Expired orders never trade: due orders are removed before every event on the book, and an `EXPIRE` event sweeps a book on a timer. Expiries are reported, journaled and snapshotted. *Done when:* the fuzz reference model covers GTD and the gateway reports `Cancelled(EXPIRED)`.
 - [ ] **Instrument rules.** Per-symbol tick size, lot size, min/max order quantity. *Done when:* off-tick prices and off-lot quantities are rejected with their own reasons, in the engine, CSV and wire protocol.
 - [ ] **Price bands and market-order protection.** Aggressive limit orders priced beyond the band around the reference price are rejected; market orders stop at the band edge instead of sweeping the book. *Done when:* covered by unit tests and the fuzz reference model.
 - [ ] **Trading halts and circuit breaker.** Per-symbol `HALT` / `RESUME`. While halted only cancels are accepted. A trade too far from the session reference price halts the book automatically. Status changes go out on the market data feed. *Done when:* covered by unit tests, the fuzz model and a gateway test.

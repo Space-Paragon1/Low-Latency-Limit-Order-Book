@@ -92,6 +92,7 @@ void Pipeline::process(const InboundMsg& in) {
     rep.leaves_qty    = r.leaves_qty;
     rep.trades        = static_cast<std::uint32_t>(r.trades.size());
     rep.stp_cancels   = static_cast<std::uint32_t>(r.stp_cancels.size());
+    rep.expired       = static_cast<std::uint32_t>(r.expired.size());
     rep.type          = ev.type;
     rep.status        = r.status;
     rep.reject_reason = r.reject_reason;

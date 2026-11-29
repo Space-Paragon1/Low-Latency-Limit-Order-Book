@@ -1,7 +1,7 @@
 #pragma once
 // Deterministic random multi-symbol order flow for integration tests: limits
-// (some icebergs, some with self-trade prevention), markets, cancels and
-// replaces of live orders, and stops.
+// (some icebergs, some GTD, some with self-trade prevention), markets, cancels
+// and replaces of live orders, stops and EXPIRE events.
 
 #include "lob/OrderEvent.h"
 
@@ -29,6 +29,7 @@ inline std::vector<OrderEvent> randomFlow(std::size_t n, std::uint64_t seed) {
             OrderEvent e = OrderEvent::limit(ts, sym, next, side, px, qty);
             if (roll % 7 == 0) e = e.withDisplay(1 + qty / 4);
             if (roll % 5 == 0) e = e.withOwner(static_cast<OwnerId>(1 + rng() % 2), StpMode::CANCEL_RESTING);
+            if (roll % 11 == 0) e = e.withExpiry(ts + 1 + rng() % 400);
             out.push_back(e);
             live.push_back(next++);
         } else if (roll < 65) {
@@ -38,8 +39,10 @@ inline std::vector<OrderEvent> randomFlow(std::size_t n, std::uint64_t seed) {
         } else if (roll < 95) {
             out.push_back(OrderEvent::replace(ts, sym, live[rng() % live.size()], next, px, qty));
             live.push_back(next++);
-        } else {
+        } else if (roll < 98) {
             out.push_back(OrderEvent::stopMarket(ts, sym, next++, side, px, qty));
+        } else {
+            out.push_back(OrderEvent::expire(ts, sym));
         }
     }
     return out;

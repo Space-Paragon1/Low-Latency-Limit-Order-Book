@@ -21,14 +21,16 @@ namespace lob {
 //   timestamp,symbol,REPLACE,id,side,price,qty,new_id,new_price,new_qty
 //   timestamp,symbol,STOP_MARKET,id,side,stop_price,qty[,0][,attr=value...]
 //   timestamp,symbol,STOP_LIMIT,id,side,stop_price,qty,limit_price[,attr=value...]
+//   timestamp,symbol,EXPIRE                                   expire due GTD orders
 //
 //   attributes (optional, any order, after the positional fields):
-//     display=N   iceberg: show at most N of qty (LIMIT, GTC/POST_ONLY only)
+//     display=N   iceberg: show at most N of qty (LIMIT that can rest)
 //     owner=N     participant id for self-trade prevention (0 = none)
 //     stp=MODE    NONE | CANCEL_RESTING | CANCEL_AGGRESSOR | CANCEL_BOTH
+//     expire=T    GTD expiry, same clock as timestamp (needs tif GTD)
 //
-//   side   BUY | SELL                      (case-insensitive)
-//   tif    GTC | IOC | FOK | POST_ONLY     (case-insensitive, default GTC)
+//   side   BUY | SELL                          (case-insensitive)
+//   tif    GTC | IOC | FOK | POST_ONLY | GTD   (case-insensitive, default GTC)
 //   price  decimal with at most 2 decimals: "150", "150.2", "150.25"
 //          → 15000, 15020, 15025 ticks.  Finer precision ("150.255") and
 //          negative values are rejected rather than silently rounded.

@@ -67,6 +67,7 @@ enum class CancelReason : std::uint8_t {
     NOT_RESTED = 'I',   // IOC/FOK/market remainder, or aggressor killed by STP
     SELF_TRADE = 'S',   // resting order removed by self-trade prevention
     DISCONNECT = 'D',   // cancel-on-disconnect (also gateway restart)
+    EXPIRED    = 'E',   // GTD expiry reached
 };
 
 // ── Client → gateway ──────────────────────────────────────────────────────────
@@ -80,7 +81,7 @@ struct Logon {
 
 struct NewOrder {
     static constexpr MsgType     kType = MsgType::NEW_ORDER;
-    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 4 + 24;
+    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 4 + 32;
     std::uint64_t cl_ord_id{0};
     Symbol        symbol;
     Side          side{Side::BUY};
@@ -90,9 +91,10 @@ struct NewOrder {
     Price         price{0};
     Qty           qty{0};
     Qty           display_qty{0};
+    Timestamp     expire_time{0};   // GTD: ns since the Unix epoch (gateway clock)
     template <class S, class F> static void fields(S& s, F&& f) {
         f(s.cl_ord_id); f(s.symbol); f(s.side); f(s.ord_type); f(s.tif); f(s.stp);
-        f(s.price); f(s.qty); f(s.display_qty);
+        f(s.price); f(s.qty); f(s.display_qty); f(s.expire_time);
     }
 };
 
@@ -223,14 +225,15 @@ struct MdTob {
 namespace detail {
 
 constexpr bool valid(Side v) noexcept { return static_cast<unsigned>(v) <= 1; }
-constexpr bool valid(TimeInForce v) noexcept { return static_cast<unsigned>(v) <= 3; }
+constexpr bool valid(TimeInForce v) noexcept { return v <= kLastTimeInForce; }
 constexpr bool valid(StpMode v) noexcept { return static_cast<unsigned>(v) <= 3; }
 constexpr bool valid(OrdType v) noexcept { return static_cast<unsigned>(v) <= 1; }
 constexpr bool valid(RejectReason v) noexcept { return static_cast<std::size_t>(v) < kRejectReasonCount; }
 constexpr bool valid(Liquidity v) noexcept { return v == Liquidity::ADDED || v == Liquidity::REMOVED; }
 constexpr bool valid(CancelReason v) noexcept {
     return v == CancelReason::USER || v == CancelReason::NOT_RESTED ||
-           v == CancelReason::SELF_TRADE || v == CancelReason::DISCONNECT;
+           v == CancelReason::SELF_TRADE || v == CancelReason::DISCONNECT ||
+           v == CancelReason::EXPIRED;
 }
 
 struct Writer {
