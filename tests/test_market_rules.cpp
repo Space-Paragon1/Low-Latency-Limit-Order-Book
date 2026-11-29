@@ -354,3 +354,114 @@ TEST(instruments_file_flags_duplicates) {
     ASSERT_EQ(parsed.errors[0].message, std::string("duplicate symbol"));
     ASSERT_EQ(parsed.errors[1].line, 6u);
 }
+
+// ─── Price bands and market-order protection ─────────────────────────────────
+
+namespace {
+
+// 5% band around 100.00 before any trade.
+InstrumentRules banded(Price reference = 10000) {
+    InstrumentRules r;
+    r.band_bps        = 500;
+    r.reference_price = reference;
+    return r;
+}
+
+}  // namespace
+
+TEST(band_rejects_aggressive_prices_but_not_passive_ones) {
+    OrderBook book(kSym, 64, banded());   // band [95.00, 105.00]
+    ASSERT_EQ(book.addLimit(buy(1, 10501, 1)).reject_reason, RejectReason::PRICE_OUT_OF_BAND);
+    ASSERT_TRUE(book.addLimit(buy(2, 10500, 1)).accepted());   // on the edge
+    ASSERT_TRUE(book.addLimit(buy(3, 5000, 1)).accepted());    // far below: passive, fine
+    ASSERT_EQ(book.addLimit(sell(4, 9499, 1)).reject_reason, RejectReason::PRICE_OUT_OF_BAND);
+    ASSERT_TRUE(book.addLimit(sell(5, 20000, 1)).accepted());  // far above: passive, fine
+    // Replace is checked against the original order's side.
+    ASSERT_EQ(book.replace(replace(3, 6, 10600, 1)).reject_reason, RejectReason::PRICE_OUT_OF_BAND);
+    ASSERT_TRUE(book.contains(3));
+    ASSERT_VALID(book);
+}
+
+TEST(band_follows_the_last_trade) {
+    OrderBook book(kSym, 64, banded());
+    book.addLimit(sell(1, 10400, 1));
+    book.addLimit(buy(2, 10400, 1));                  // trade at 104.00: band [98.80, 109.20]
+    ASSERT_EQ(book.lastTradePrice(), 10400);
+    ASSERT_TRUE(book.addLimit(buy(3, 10900, 1)).accepted());
+    ASSERT_EQ(book.addLimit(buy(4, 10921, 1)).reject_reason, RejectReason::PRICE_OUT_OF_BAND);
+    ASSERT_EQ(book.addLimit(sell(5, 9879, 1)).reject_reason, RejectReason::PRICE_OUT_OF_BAND);
+}
+
+TEST(band_needs_a_reference) {
+    OrderBook book(kSym, 64, banded(0));   // no reference and no trade yet: no band
+    ASSERT_TRUE(book.addLimit(buy(1, 99999, 1)).accepted());
+    ASSERT_TRUE(book.addLimit(sell(2, 99999, 1)).accepted());   // trades at 999.99
+    ASSERT_EQ(book.addLimit(buy(3, 200000, 1)).reject_reason, RejectReason::PRICE_OUT_OF_BAND);
+}
+
+TEST(market_order_protection_stops_at_the_band_edge) {
+    OrderBook book(kSym, 64, banded());
+    book.addLimit(sell(1, 10200, 10));
+    book.addLimit(sell(2, 10500, 10));
+    book.addLimit(sell(3, 10600, 10));   // passive, outside the band
+    auto r = book.addMarket(mktBuy(4, 30));
+    // 102.00 trades first, which moves the reference, but the cap was fixed
+    // at entry (105.00): the 106.00 level is untouched.
+    ASSERT_EQ(r.trades.size(), 2u);
+    ASSERT_EQ(r.filled_qty, 20u);
+    ASSERT_EQ(r.status, OrderStatus::CANCELLED);
+    ASSERT_EQ(book.bestAskPrice(), 10600);
+    ASSERT_VALID(book);
+}
+
+TEST(market_fok_counts_only_liquidity_inside_the_band) {
+    OrderBook book(kSym, 64, banded());
+    book.addLimit(buy(1, 9600, 10));
+    book.addLimit(buy(2, 9400, 10));   // below the 95.00 floor
+    auto r = book.addMarket(mktSell(3, 15, TimeInForce::FOK));
+    ASSERT_EQ(r.status, OrderStatus::CANCELLED);
+    ASSERT_TRUE(r.trades.empty());
+    r = book.addMarket(mktSell(4, 10, TimeInForce::FOK));
+    ASSERT_EQ(r.status, OrderStatus::FILLED);
+}
+
+TEST(released_stop_market_is_protected_from_the_trigger_price) {
+    OrderBook book(kSym, 64, banded());
+    book.addStop(stopMkt(1, Side::SELL, 9900, 30));   // sell stop at 99.00
+    book.addLimit(buy(2, 9900, 10));
+    book.addLimit(buy(3, 9600, 10));
+    book.addLimit(buy(4, 9300, 10));                  // passive, far below
+    // A trade at 99.00 elects the stop; its band is 99.00 ± 4.95 → floor 94.05.
+    auto r = book.addLimit(sell(5, 9900, 5));
+    ASSERT_EQ(r.trades.size(), 3u);                   // 5 @ 99.00, then the stop: 5 @ 99.00, 10 @ 96.00
+    ASSERT_EQ(r.trades[2].price, 9600);
+    ASSERT_FALSE(book.contains(1));                   // remainder cancelled at the band edge
+    ASSERT_EQ(book.bestBidPrice(), 9300);
+    ASSERT_VALID(book);
+}
+
+TEST(stop_limit_orders_are_not_banded) {
+    OrderBook book(kSym, 64, banded());
+    // The limit 120.00 is far beyond the band, but a stop-limit carries its own limit.
+    ASSERT_TRUE(book.addStop(stopLmt(1, Side::BUY, 10100, 12000, 5)).accepted());
+}
+
+TEST(band_width_does_not_overflow) {
+    InstrumentRules r;
+    r.band_bps = InstrumentRules::kMaxBandBps;
+    const Price big = 9'000'000'000'000'000'000LL / 100;   // far beyond any real price
+    ASSERT_EQ(r.bandWidth(big), big / 10'000 * 100'000 + big % 10'000 * 100'000 / 10'000);
+    r.band_bps = 250;
+    ASSERT_EQ(r.bandWidth(10000), 250);
+    ASSERT_EQ(r.bandWidth(10001), 250);   // rounded down
+}
+
+TEST(instrument_band_attributes_parse) {
+    using Kind = MessageParser::LineResult::Kind;
+    auto r = MessageParser::parseInstrumentLine("ES,0.25,1,band_bps=500,reference=4500.00");
+    ASSERT_TRUE(r.kind == Kind::EVENT);
+    ASSERT_EQ(r.instrument.rules.band_bps, 500u);
+    ASSERT_EQ(r.instrument.rules.reference_price, 450000);
+    ASSERT_TRUE(MessageParser::parseInstrumentLine("ES,0.25,1,reference=4500.10").kind == Kind::INVALID);
+    ASSERT_TRUE(MessageParser::parseInstrumentLine("ES,0.25,1,band_bps=100001").kind == Kind::INVALID);
+}

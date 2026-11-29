@@ -95,8 +95,8 @@ struct DepthLevel {
 // an expired order never trades.  expire(now) does only that (an EXPIRE
 // event), for timers.  Event timestamps are expected to be non-decreasing.
 //
-// Instrument rules (tick size, lot size, min/max quantity) are checked as
-// orders enter; see InstrumentRules.
+// Instrument rules (tick size, lot size, min/max quantity, price band and
+// market-order protection) are checked as orders enter; see InstrumentRules.
 class OrderBook {
 public:
     // Throws std::invalid_argument if `rules` is not valid().
@@ -199,7 +199,7 @@ private:
     struct Aggressor {
         OrderId     id;
         Side        side;
-        Price       limit;     // ignored for market orders
+        Price       limit;     // used only when `limited`
         Qty         qty;       // total quantity
         Qty         display;   // iceberg peak; 0 = fully displayed
         TimeInForce tif;
@@ -207,7 +207,8 @@ private:
         StpMode     stp;
         Timestamp   ts;
         Timestamp   expire;    // GTD expiry; 0 otherwise
-        bool        limited;   // limit (true) or market (false)
+        bool        limited;   // has a price limit: a limit order, or a band-protected market order
+        bool        market;    // never rests (market / released stop-market)
         bool        killed;    // set by match(): STP cancelled the remainder
     };
     struct Iceberg {
@@ -228,6 +229,9 @@ private:
 
     [[nodiscard]] RejectReason checkNewOrder(OrderId id, Qty qty) const noexcept;
     [[nodiscard]] bool         wouldCross(Side side, Price price) const noexcept;
+    [[nodiscard]] bool         band(Price& lower, Price& upper) const noexcept;
+    [[nodiscard]] bool         outOfBand(Side side, Price price) const noexcept;
+    void                       protect(Aggressor& a) const noexcept;   // market-order band cap
     [[nodiscard]] bool         canFill(const Aggressor& a) const noexcept;
     [[nodiscard]] Qty          reserveOf(const detail::OrderNode* n) const noexcept;
     [[nodiscard]] Timestamp    expiryOf(const detail::OrderNode* n) const noexcept;

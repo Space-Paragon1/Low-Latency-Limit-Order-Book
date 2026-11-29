@@ -296,11 +296,19 @@ MessageParser::InstrumentLine MessageParser::parseInstrumentLine(std::string_vie
             if (!parseUnsigned(val, ins.rules.min_qty)) return bad("invalid min_qty");
         } else if (iequals(key, "MAX_QTY")) {
             if (!parseUnsigned(val, ins.rules.max_qty)) return bad("invalid max_qty");
+        } else if (iequals(key, "BAND_BPS")) {
+            if (!parseUnsigned(val, ins.rules.band_bps) || ins.rules.band_bps > InstrumentRules::kMaxBandBps)
+                return bad("invalid band_bps");
+        } else if (iequals(key, "REFERENCE")) {
+            const auto ref = parsePrice(val);
+            if (!ref) return bad("invalid reference price");
+            ins.rules.reference_price = *ref;
         } else {
             return bad("unknown instrument attribute");
         }
     }
     if (!ins.rules.valid()) return bad("inconsistent rules (min/max must be lot multiples, min <= max)");
+    if (ins.rules.reference_price % ins.rules.tick_size != 0) return bad("reference price is not on the tick grid");
     out.kind = Kind::EVENT;
     return out;
 }

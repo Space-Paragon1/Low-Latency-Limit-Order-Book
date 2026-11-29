@@ -97,6 +97,34 @@ bool OrderBook::wouldCross(Side side, Price price) const noexcept {
     return !bids_.empty() && price <= bids_.bestPrice();
 }
 
+// ─── Price band ───────────────────────────────────────────────────────────────
+
+bool OrderBook::band(Price& lower, Price& upper) const noexcept {
+    if (rules_.band_bps == 0) return false;
+    const Price ref = last_trade_price_ != 0 ? last_trade_price_ : rules_.reference_price;
+    if (ref == 0) return false;
+    const Price w = rules_.bandWidth(ref);
+    lower = ref - w;
+    upper = ref + w;
+    return true;
+}
+
+// Only the aggressive direction is banded: a buy far below the market or a
+// sell far above it is harmless.
+bool OrderBook::outOfBand(Side side, Price price) const noexcept {
+    Price lower = 0, upper = 0;
+    if (!band(lower, upper)) return false;
+    return side == Side::BUY ? price > upper : price < lower;
+}
+
+// A market order may execute only up to the band edge on its side.
+void OrderBook::protect(Aggressor& a) const noexcept {
+    Price lower = 0, upper = 0;
+    if (!band(lower, upper)) return;
+    a.limited = true;
+    a.limit   = a.side == Side::BUY ? upper : lower;
+}
+
 // Reserve of a resting order.  A level with no hidden quantity cannot hold an
 // iceberg, which keeps the side-table lookup off the common path.
 Qty OrderBook::reserveOf(const OrderNode* n) const noexcept {
@@ -373,7 +401,7 @@ void OrderBook::execute(Aggressor& a, MatchResult& r) {
 
     if (remaining == 0) {
         r.status = OrderStatus::FILLED;
-    } else if (!a.limited || a.killed || a.tif == TimeInForce::IOC || a.tif == TimeInForce::FOK) {
+    } else if (a.market || a.killed || a.tif == TimeInForce::IOC || a.tif == TimeInForce::FOK) {
         r.status = OrderStatus::CANCELLED;
     } else {
         rest(a, remaining);
@@ -409,9 +437,11 @@ void OrderBook::collectStops(Ladder& stops, Elected elected) {
 }
 
 void OrderBook::releaseStop(const OrderNode& stop, Timestamp ts, MatchResult& r) {
-    Aggressor a{stop.id,  stop.side, stop.limit_price, stop.qty, 0,
-                TimeInForce::GTC, stop.owner, stop.stp, ts, 0,
-                stop.type == OrderType::STOP_LIMIT, false};
+    const bool market = stop.type == OrderType::STOP_MARKET;
+    Aggressor  a{stop.id,  stop.side, stop.limit_price, stop.qty, 0,
+                 TimeInForce::GTC, stop.owner, stop.stp, ts, 0,
+                 !market, market, false};
+    if (market) protect(a);   // band from the last trade at release time
     execute(a, r);
 }
 
@@ -458,6 +488,7 @@ MatchResult OrderBook::addLimit(const OrderEvent& ev) {
         return reject(why, before);
     if (const RejectReason why = rules_.checkPrice(ev.price); why != RejectReason::NONE)
         return reject(why, before);
+    if (outOfBand(ev.side, ev.price)) return reject(RejectReason::PRICE_OUT_OF_BAND, before);
     if (ev.tif == TimeInForce::GTD ? ev.expire_time <= ev.timestamp : ev.expire_time != 0)
         return reject(RejectReason::INVALID_EXPIRE_TIME, before);
     if (ev.display_qty != 0 && (ev.display_qty > ev.qty || ev.display_qty % rules_.lot_size != 0 ||
@@ -465,7 +496,7 @@ MatchResult OrderBook::addLimit(const OrderEvent& ev) {
         return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
     Aggressor a{ev.order_id, ev.side, ev.price,     ev.qty,         ev.display_qty, ev.tif,
-                ev.owner,    ev.stp,  ev.timestamp, ev.expire_time, true,           false};
+                ev.owner,    ev.stp,  ev.timestamp, ev.expire_time, true,           false, false};
     MatchResult r;
     execute(a, r);
     runStops(ev.timestamp);
@@ -484,7 +515,8 @@ MatchResult OrderBook::addMarket(const OrderEvent& ev) {
     if (ev.display_qty != 0) return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
     Aggressor a{ev.order_id, ev.side, 0, ev.qty, 0, ev.tif, ev.owner, ev.stp, ev.timestamp, 0,
-                false, false};
+                false, true, false};
+    protect(a);
     MatchResult r;
     execute(a, r);
     runStops(ev.timestamp);
@@ -578,6 +610,7 @@ MatchResult OrderBook::replace(const OrderEvent& ev) {
         return reject(why, before);
     if (const RejectReason why = rules_.checkPrice(ev.new_price); why != RejectReason::NONE)
         return reject(why, before);
+    if (outOfBand(n->side, ev.new_price)) return reject(RejectReason::PRICE_OUT_OF_BAND, before);
     const OrderId new_id = ev.new_order_id;
     if (new_id != n->id && orders_.find(new_id) != nullptr)
         return reject(RejectReason::DUPLICATE_ORDER_ID, before);
@@ -620,7 +653,7 @@ MatchResult OrderBook::replace(const OrderEvent& ev) {
     }
 
     Aggressor a{new_id,  n->side,  ev.new_price, ev.new_qty,   ice != nullptr ? ice->peak : 0,
-                n->tif,  n->owner, n->stp,       ev.timestamp, expiryOf(n), true, false};
+                n->tif,  n->owner, n->stp,       ev.timestamp, expiryOf(n), true, false, false};
     if (a.tif == TimeInForce::POST_ONLY && wouldCross(a.side, a.limit))
         return reject(RejectReason::POST_ONLY_WOULD_CROSS, before);
 

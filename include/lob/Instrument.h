@@ -11,15 +11,29 @@ namespace lob {
 // Static configuration loaded at start-up (see MessageParser::parseInstrumentsFile).
 // Rules apply to orders as they enter; orders already resting are never
 // re-validated.  Recovery assumes the same rules as the original run.
+//
+// Price band: with band_bps > 0, the band is reference ± reference * band_bps /
+// 10000 (rounded down), where the reference is the last trade price, or
+// reference_price before the first trade (no band if both are 0).  A buy
+// limit priced above the band or a sell limit below it is rejected
+// (PRICE_OUT_OF_BAND); passive prices outside it are fine.  Market orders and
+// released stop-market orders are protected: they execute only up to the
+// band edge and the rest is cancelled.  Stop-limit orders carry their own
+// protection (the limit) and are not banded.
 struct InstrumentRules {
-    Price tick_size{1};   // prices (and stop/limit prices) must be multiples, in 0.01 ticks
-    Qty   lot_size{1};    // quantities (and iceberg display sizes) must be multiples
-    Qty   min_qty{0};     // smallest order quantity; 0 = no minimum beyond > 0
-    Qty   max_qty{0};     // largest order quantity;  0 = no maximum
+    static constexpr std::uint32_t kMaxBandBps = 100'000;   // 1000%
+
+    Price         tick_size{1};        // prices (and stop/limit prices) must be multiples, in 0.01 ticks
+    Qty           lot_size{1};         // quantities (and iceberg display sizes) must be multiples
+    Qty           min_qty{0};          // smallest order quantity; 0 = no minimum beyond > 0
+    Qty           max_qty{0};          // largest order quantity;  0 = no maximum
+    std::uint32_t band_bps{0};         // price band half-width in basis points; 0 = off
+    Price         reference_price{0};  // band reference before the first trade; 0 = none
 
     friend bool operator==(const InstrumentRules& a, const InstrumentRules& b) noexcept {
         return a.tick_size == b.tick_size && a.lot_size == b.lot_size && a.min_qty == b.min_qty &&
-               a.max_qty == b.max_qty;
+               a.max_qty == b.max_qty && a.band_bps == b.band_bps &&
+               a.reference_price == b.reference_price;
     }
     friend bool operator!=(const InstrumentRules& a, const InstrumentRules& b) noexcept { return !(a == b); }
 
@@ -27,6 +41,7 @@ struct InstrumentRules {
     [[nodiscard]] bool valid() const noexcept {
         if (tick_size <= 0 || lot_size == 0) return false;
         if (min_qty % lot_size != 0 || max_qty % lot_size != 0) return false;
+        if (band_bps > kMaxBandBps || reference_price < 0) return false;
         return max_qty == 0 || min_qty <= max_qty;
     }
 
@@ -41,6 +56,12 @@ struct InstrumentRules {
         if (p <= 0) return RejectReason::INVALID_PRICE;
         if (tick_size != 1 && p % tick_size != 0) return RejectReason::INVALID_TICK_SIZE;
         return RejectReason::NONE;
+    }
+
+    // Band half-width around `ref` (> 0), computed without overflow.
+    [[nodiscard]] Price bandWidth(Price ref) const noexcept {
+        const auto bps = static_cast<Price>(band_bps);
+        return ref / 10'000 * bps + ref % 10'000 * bps / 10'000;
     }
 };
 

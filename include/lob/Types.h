@@ -79,8 +79,9 @@ enum class RejectReason : std::uint8_t {
     INVALID_TICK_SIZE,      // a price is not a multiple of the instrument's tick size
     INVALID_LOT_SIZE,       // a quantity is not a multiple of the instrument's lot size
     UNKNOWN_SYMBOL,         // the engine only trades configured instruments
+    PRICE_OUT_OF_BAND,      // an aggressive limit price beyond the instrument's price band
 };
-inline constexpr std::size_t kRejectReasonCount = 12;
+inline constexpr std::size_t kRejectReasonCount = 13;
 
 constexpr Side opposite(Side s) noexcept {
     return s == Side::BUY ? Side::SELL : Side::BUY;
@@ -158,6 +159,7 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::INVALID_TICK_SIZE:        return "INVALID_TICK_SIZE";
         case RejectReason::INVALID_LOT_SIZE:         return "INVALID_LOT_SIZE";
         case RejectReason::UNKNOWN_SYMBOL:           return "UNKNOWN_SYMBOL";
+        case RejectReason::PRICE_OUT_OF_BAND:        return "PRICE_OUT_OF_BAND";
     }
     return "?";
 }

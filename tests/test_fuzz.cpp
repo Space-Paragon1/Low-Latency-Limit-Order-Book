@@ -111,6 +111,7 @@ private:
         StpMode     stp;
         Timestamp   ts;
         Timestamp   expire;
+        bool        market;   // never rests
     };
 
     static Result rej(RejectReason why) {
@@ -150,6 +151,31 @@ private:
         if (p <= 0) return RejectReason::INVALID_PRICE;
         if (p % rules_.tick_size != 0) return RejectReason::INVALID_TICK_SIZE;
         return RejectReason::NONE;
+    }
+
+    // Band around the last trade (or the configured reference before one).
+    bool bandEdges(Price& lo, Price& hi) const {
+        if (rules_.band_bps == 0) return false;
+        const Price ref = last_ != 0 ? last_ : rules_.reference_price;
+        if (ref == 0) return false;
+        const Price w = static_cast<Price>(static_cast<long double>(ref) * rules_.band_bps / 10000.0L);
+        lo = ref - w;
+        hi = ref + w;
+        return true;
+    }
+    bool outOfBand(Side side, Price px) const {
+        Price lo = 0, hi = 0;
+        if (!bandEdges(lo, hi)) return false;
+        return side == Side::BUY ? px > hi : px < lo;
+    }
+    // A market order becomes a limit at its band edge, but never rests.
+    Incoming protect(Incoming a) const {
+        Price lo = 0, hi = 0;
+        if (bandEdges(lo, hi)) {
+            a.limited = true;
+            a.limit   = a.side == Side::BUY ? hi : lo;
+        }
+        return a;
     }
 
     bool live(OrderId id) const {
@@ -243,7 +269,7 @@ private:
         r.filled = a.qty - rem;
         if (rem == 0) {
             r.status = OrderStatus::FILLED;
-        } else if (!a.limited || killed || a.tif == TimeInForce::IOC || a.tif == TimeInForce::FOK) {
+        } else if (a.market || killed || a.tif == TimeInForce::IOC || a.tif == TimeInForce::FOK) {
             r.status = OrderStatus::CANCELLED;
         } else {
             const Qty shown = (a.display != 0 && a.display < rem) ? a.display : rem;
@@ -256,8 +282,9 @@ private:
     }
 
     Result release(const Stop& s, Timestamp ts) {
-        return exec(Incoming{s.id, s.side, s.type == OrderType::STOP_LIMIT, s.limit, s.qty, 0,
-                             TimeInForce::GTC, s.owner, s.stp, ts, 0});
+        const bool market = s.type == OrderType::STOP_MARKET;
+        Incoming   a{s.id, s.side, !market, s.limit, s.qty, 0, TimeInForce::GTC, s.owner, s.stp, ts, 0, market};
+        return exec(market ? protect(a) : a);
     }
 
     void runStops(Timestamp ts) {
@@ -289,6 +316,7 @@ private:
                 if (const auto why = qtyRule(ev.qty); why != RejectReason::NONE) return rej(why);
                 if (live(ev.order_id)) return rej(RejectReason::DUPLICATE_ORDER_ID);
                 if (const auto why = priceRule(ev.price); why != RejectReason::NONE) return rej(why);
+                if (outOfBand(ev.side, ev.price)) return rej(RejectReason::PRICE_OUT_OF_BAND);
                 if (ev.tif == TimeInForce::GTD ? ev.expire_time <= ev.timestamp : ev.expire_time != 0)
                     return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0 &&
@@ -296,7 +324,7 @@ private:
                      ev.tif == TimeInForce::IOC || ev.tif == TimeInForce::FOK))
                     return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
                 Result r = exec(Incoming{ev.order_id, ev.side, true, ev.price, ev.qty, ev.display_qty,
-                                         ev.tif, ev.owner, ev.stp, ev.timestamp, ev.expire_time});
+                                         ev.tif, ev.owner, ev.stp, ev.timestamp, ev.expire_time, false});
                 runStops(ev.timestamp);
                 return r;
             }
@@ -307,8 +335,8 @@ private:
                     return rej(RejectReason::INVALID_TIME_IN_FORCE);
                 if (ev.expire_time != 0) return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0) return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
-                Result r = exec(Incoming{ev.order_id, ev.side, false, 0, ev.qty, 0, ev.tif, ev.owner,
-                                         ev.stp, ev.timestamp, 0});
+                Result r = exec(protect(Incoming{ev.order_id, ev.side, false, 0, ev.qty, 0, ev.tif,
+                                                 ev.owner, ev.stp, ev.timestamp, 0, true}));
                 runStops(ev.timestamp);
                 return r;
             }
@@ -331,6 +359,7 @@ private:
                 if (i == orders_.size()) return rej(RejectReason::UNKNOWN_ORDER);
                 if (const auto why = qtyRule(ev.new_qty); why != RejectReason::NONE) return rej(why);
                 if (const auto why = priceRule(ev.new_price); why != RejectReason::NONE) return rej(why);
+                if (outOfBand(orders_[i].side, ev.new_price)) return rej(RejectReason::PRICE_OUT_OF_BAND);
                 if (ev.new_order_id != ev.order_id && live(ev.new_order_id))
                     return rej(RejectReason::DUPLICATE_ORDER_ID);
                 Order& o = orders_[i];
@@ -343,7 +372,7 @@ private:
                 }
                 const Incoming a{ev.new_order_id, o.side, true, ev.new_price, ev.new_qty,
                                  o.reserve > 0 ? o.peak : 0, o.tif, o.owner, o.stp, ev.timestamp,
-                                 o.expire};
+                                 o.expire, false};
                 if (a.tif == TimeInForce::POST_ONLY && wouldCross(a.side, a.limit))
                     return rej(RejectReason::POST_ONLY_WOULD_CROSS);
                 orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -504,9 +533,9 @@ std::string describe(const OrderEvent& ev) {
 InstrumentRules rulesForSeed(std::uint64_t seed) {
     InstrumentRules r;
     switch (seed % 4) {
-        case 1: r.tick_size = 2; break;
+        case 1: r.tick_size = 2; r.band_bps = 400; r.reference_price = 100; break;
         case 2: r.lot_size = 2; r.max_qty = 16; break;
-        case 3: r.tick_size = 5; r.lot_size = 3; r.min_qty = 3; break;
+        case 3: r.tick_size = 5; r.lot_size = 3; r.min_qty = 3; r.band_bps = 700; break;   // band after 1st trade
         default: break;
     }
     return r;
