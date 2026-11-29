@@ -18,6 +18,7 @@ struct GatewayConfig {
     int            md_ttl{1};                // multicast hops
     std::size_t    expected_orders_per_book{1 << 16};
     std::string    journal_path;             // write-ahead journal; empty = none
+    std::string    instruments_path;         // reference data; when set only these symbols trade
     JournalOptions journal_options{1 << 20, 1, 0};   // default: hand each record to the OS
     std::size_t    max_write_buffer{16 << 20};       // per session; slower clients are dropped
     bool           busy_poll{false};         // spin on poll(0) instead of sleeping in poll

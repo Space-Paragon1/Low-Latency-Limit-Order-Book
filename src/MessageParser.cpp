@@ -257,6 +257,75 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
     return r;
 }
 
+// ─── Instruments ──────────────────────────────────────────────────────────────
+
+MessageParser::InstrumentLine MessageParser::parseInstrumentLine(std::string_view line) {
+    InstrumentLine out;
+    auto bad = [&](std::string_view why) {
+        out.kind  = Kind::INVALID;
+        out.error = why;
+        return out;
+    };
+    line = trim(line);
+    if (line.empty() || line.front() == '#') return out;
+
+    std::array<std::string_view, 12> f{};
+    std::size_t n = 0;
+    for (std::size_t start = 0;;) {
+        const std::size_t comma = line.find(',', start);
+        if (n == f.size()) return bad("too many fields");
+        f[n++] = trim(line.substr(start, comma == std::string_view::npos ? comma : comma - start));
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    if (n < 3) return bad("expected symbol,tick_size,lot_size");
+
+    Instrument& ins = out.instrument;
+    if (f[0].empty() || !Symbol::tryParse(f[0], ins.symbol)) return bad("invalid symbol (must be 1-16 characters)");
+    const auto tick = parsePrice(f[1]);
+    if (!tick || *tick <= 0) return bad("invalid tick size");
+    ins.rules.tick_size = *tick;
+    if (!parseUnsigned(f[2], ins.rules.lot_size) || ins.rules.lot_size == 0) return bad("invalid lot size");
+
+    for (std::size_t i = 3; i < n; ++i) {
+        const std::size_t eq = f[i].find('=');
+        if (eq == std::string_view::npos) return bad("expected attr=value");
+        const std::string_view key = trim(f[i].substr(0, eq));
+        const std::string_view val = trim(f[i].substr(eq + 1));
+        if (iequals(key, "MIN_QTY")) {
+            if (!parseUnsigned(val, ins.rules.min_qty)) return bad("invalid min_qty");
+        } else if (iequals(key, "MAX_QTY")) {
+            if (!parseUnsigned(val, ins.rules.max_qty)) return bad("invalid max_qty");
+        } else {
+            return bad("unknown instrument attribute");
+        }
+    }
+    if (!ins.rules.valid()) return bad("inconsistent rules (min/max must be lot multiples, min <= max)");
+    out.kind = Kind::EVENT;
+    return out;
+}
+
+MessageParser::ParsedInstruments MessageParser::parseInstrumentsFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open instruments file: " + path);
+    ParsedInstruments out;
+    std::string       line;
+    std::size_t       line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        const InstrumentLine r = parseInstrumentLine(line);
+        if (r.kind == Kind::INVALID) {
+            out.errors.push_back(ParseError{line_no, std::string(r.error), std::string(trim(line))});
+        } else if (r.kind == Kind::EVENT) {
+            bool dup = false;
+            for (const Instrument& i : out.instruments) dup = dup || i.symbol == r.instrument.symbol;
+            if (dup) out.errors.push_back(ParseError{line_no, "duplicate symbol", std::string(trim(line))});
+            else     out.instruments.push_back(r.instrument);
+        }
+    }
+    return out;
+}
+
 std::optional<OrderEvent> MessageParser::parseCSVLine(std::string_view line) {
     LineResult r = parseLine(line);
     if (r.kind != Kind::EVENT) return std::nullopt;

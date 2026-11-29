@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lob/Instrument.h"
 #include "lob/OrderEvent.h"
 #include "lob/Types.h"
 #include "lob/detail/ObjectPool.h"
@@ -93,9 +94,13 @@ struct DepthLevel {
 // of expiry time, then order id) and reports them in MatchResult::expired, so
 // an expired order never trades.  expire(now) does only that (an EXPIRE
 // event), for timers.  Event timestamps are expected to be non-decreasing.
+//
+// Instrument rules (tick size, lot size, min/max quantity) are checked as
+// orders enter; see InstrumentRules.
 class OrderBook {
 public:
-    explicit OrderBook(Symbol symbol, std::size_t expected_orders = 1024);
+    // Throws std::invalid_argument if `rules` is not valid().
+    explicit OrderBook(Symbol symbol, std::size_t expected_orders = 1024, InstrumentRules rules = {});
 
     OrderBook(const OrderBook&)            = delete;
     OrderBook& operator=(const OrderBook&) = delete;
@@ -155,7 +160,13 @@ public:
     // snapshot).  Orders keep their relative priority within each level.
     // Throws std::invalid_argument if the state is inconsistent (duplicate
     // ids, zero quantities, malformed icebergs or stops, a crossed book...).
-    static OrderBook fromState(const BookState& state, std::size_t expected_orders = 1024);
+    static OrderBook fromState(const BookState& state, std::size_t expected_orders = 1024,
+                               InstrumentRules rules = {});
+
+    [[nodiscard]] const InstrumentRules& rules() const noexcept { return rules_; }
+    // Applies to orders entered from now on.  Throws std::invalid_argument if
+    // `rules` is not valid().
+    void setRules(const InstrumentRules& rules);
 
     // Aggregated L2 depth, best level first, up to `max_levels` levels.
     [[nodiscard]] std::vector<DepthLevel> depth(Side side, std::size_t max_levels) const;
@@ -245,7 +256,8 @@ private:
     template <class Ladder, class Elected>
     void collectStops(Ladder& stops, Elected elected);
 
-    Symbol    symbol_;
+    Symbol          symbol_;
+    InstrumentRules rules_;
     BidLadder bids_;
     AskLadder asks_;
     AskLadder buy_stops_;    // elected when a trade prints at or above the stop: lowest first

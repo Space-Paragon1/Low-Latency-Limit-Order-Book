@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lob/Instrument.h"
 #include "lob/OrderEvent.h"
 #include "lob/Types.h"
 
@@ -65,6 +66,29 @@ public:
 
     // Throws std::runtime_error if the file cannot be read.
     static ParsedFile parseCSVFile(const std::string& path);
+
+    // ── Instruments file ──────────────────────────────────────────────────────
+    //
+    //   symbol,tick_size,lot_size[,attr=value...]       e.g.  ES,0.25,1,max_qty=500
+    //
+    //   tick_size  decimal price ("0.05" = 5 ticks); lot_size an integer
+    //   attributes min_qty=N  max_qty=N
+    struct Instrument {
+        Symbol          symbol;
+        InstrumentRules rules;
+    };
+    struct InstrumentLine {
+        LineResult::Kind kind{LineResult::Kind::SKIP};
+        Instrument       instrument;
+        std::string_view error;
+    };
+    struct ParsedInstruments {
+        std::vector<Instrument> instruments;
+        std::vector<ParseError> errors;   // includes duplicate symbols
+    };
+    static InstrumentLine parseInstrumentLine(std::string_view line);
+    // Throws std::runtime_error if the file cannot be read.
+    static ParsedInstruments parseInstrumentsFile(const std::string& path);
 
     // Strict decimal price → ticks; nullopt if malformed or out of range.
     static std::optional<Price> parsePrice(std::string_view s);

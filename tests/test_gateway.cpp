@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <thread>
 
@@ -280,6 +281,29 @@ TEST(gateway_expires_gtd_orders_on_its_own_timer) {
     ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::INVALID_EXPIRE_TIME);
     h.stop();
     ASSERT_EQ(h.gw->stats().expired, 1u);
+}
+
+TEST(gateway_enforces_instrument_rules) {
+    const fs::path file = fs::temp_directory_path() / "lob_gateway_instruments.csv";
+    {
+        std::ofstream out(file);
+        out << "AAPL,0.05,10\n";
+    }
+    GatewayConfig cfg;
+    cfg.instruments_path = file.string();
+    Harness h(cfg);
+    auto    c = h.connect();
+    c.send(limit(1, Side::BUY, 10001, 10));   // 100.01 is not a 0.05 multiple
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::INVALID_TICK_SIZE);
+    c.send(limit(2, Side::BUY, 10005, 15));
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::INVALID_LOT_SIZE);
+    NewOrder other = limit(3, Side::BUY, 10000, 10);
+    other.symbol   = Symbol("MSFT");          // not listed
+    c.send(other);
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::UNKNOWN_SYMBOL);
+    c.send(limit(4, Side::BUY, 10005, 20));
+    expect<Accepted>(c);
+    fs::remove(file);
 }
 
 TEST(gateway_cancels_orders_on_disconnect) {

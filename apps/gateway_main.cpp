@@ -1,12 +1,14 @@
 // lob_gateway — order-entry gateway + UDP market data publisher.
 //
 //   lob_gateway [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]
-//               [--journal PATH] [--busy-poll]
+//               [--journal PATH] [--instruments PATH] [--busy-poll]
 //
 //   --md 239.1.1.1:30001   publish market data to a multicast group
 //   --md 127.0.0.1:30001   ... or to a unicast address
 //   --journal PATH         write-ahead journal; replayed (and resting orders
 //                          cancelled) at start-up
+//   --instruments PATH     reference data (tick/lot size, ...); only listed
+//                          symbols trade
 //
 // Stops cleanly on SIGINT/SIGTERM.
 
@@ -46,6 +48,8 @@ bool parseArgs(int argc, char** argv, lob::net::GatewayConfig& c) {
             c.md_ttl = std::atoi(v);
         } else if (a == "--journal" && (v = next())) {
             c.journal_path = v;
+        } else if (a == "--instruments" && (v = next())) {
+            c.instruments_path = v;
         } else {
             return false;
         }
@@ -61,7 +65,7 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, cfg)) {
         std::fprintf(stderr,
                      "usage: %s [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]"
-                     " [--journal PATH] [--busy-poll]\n",
+                     " [--journal PATH] [--instruments PATH] [--busy-poll]\n",
                      argv[0]);
         return 1;
     }

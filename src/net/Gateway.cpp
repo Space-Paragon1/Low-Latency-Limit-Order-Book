@@ -1,5 +1,6 @@
 #include "lob/net/Gateway.h"
 
+#include "lob/MessageParser.h"
 #include "lob/Snapshot.h"
 #include "lob/net/Protocol.h"
 #include "lob/net/Socket.h"
@@ -10,6 +11,8 @@
 #include <filesystem>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdexcept>
+#include <string>
 #include <sys/socket.h>
 #include <unordered_map>
 #include <vector>
@@ -70,7 +73,19 @@ struct Gateway::Impl {
         listener = listenTcp(config.bind_address, config.port, bound_port);
         if (config.md_port != 0) md_socket = udpSender(config.md_address, config.md_port, config.md_ttl, md_dest);
         md_buf.reserve(kMaxDatagramSize);
+        if (!config.instruments_path.empty()) loadInstruments();   // before replay: same rules
         if (!config.journal_path.empty()) recoverJournal();
+    }
+
+    void loadInstruments() {
+        const auto parsed = MessageParser::parseInstrumentsFile(config.instruments_path);
+        if (!parsed.errors.empty()) {
+            const auto& e = parsed.errors.front();
+            throw std::runtime_error("instruments file " + config.instruments_path + ":" +
+                                     std::to_string(e.line) + ": " + e.message);
+        }
+        for (const auto& i : parsed.instruments) engine.setInstrument(i.symbol, i.rules);
+        engine.setAllowUnknownSymbols(false);
     }
 
     // ── Journal recovery ────────────────────────────────────────────────────

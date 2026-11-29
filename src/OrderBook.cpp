@@ -23,8 +23,9 @@ constexpr std::size_t kGtdChunk     = 256;
 
 }  // namespace
 
-OrderBook::OrderBook(Symbol symbol, std::size_t expected_orders)
+OrderBook::OrderBook(Symbol symbol, std::size_t expected_orders, InstrumentRules rules)
     : symbol_(symbol),
+      rules_(rules),
       orders_(expected_orders),
       order_pool_(kOrderChunk),
       level_pool_(kLevelChunk),
@@ -38,6 +39,12 @@ OrderBook::OrderBook(Symbol symbol, std::size_t expected_orders)
     expired_.reserve(16);
     elected_.reserve(64);
     expiry_heap_.reserve(64);
+    if (!rules_.valid()) throw std::invalid_argument("OrderBook: invalid instrument rules");
+}
+
+void OrderBook::setRules(const InstrumentRules& rules) {
+    if (!rules.valid()) throw std::invalid_argument("OrderBook::setRules: invalid instrument rules");
+    rules_ = rules;
 }
 
 // ─── Per-operation bookkeeping ────────────────────────────────────────────────
@@ -80,7 +87,7 @@ MatchResult OrderBook::reject(RejectReason why, const Top& before) noexcept {
 }
 
 RejectReason OrderBook::checkNewOrder(OrderId id, Qty qty) const noexcept {
-    if (qty == 0) return RejectReason::INVALID_QUANTITY;
+    if (const RejectReason why = rules_.checkQty(qty); why != RejectReason::NONE) return why;
     if (orders_.find(id) != nullptr) return RejectReason::DUPLICATE_ORDER_ID;
     return RejectReason::NONE;
 }
@@ -449,11 +456,12 @@ MatchResult OrderBook::addLimit(const OrderEvent& ev) {
     expireDue(ev.timestamp);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
-    if (ev.price <= 0) return reject(RejectReason::INVALID_PRICE, before);
+    if (const RejectReason why = rules_.checkPrice(ev.price); why != RejectReason::NONE)
+        return reject(why, before);
     if (ev.tif == TimeInForce::GTD ? ev.expire_time <= ev.timestamp : ev.expire_time != 0)
         return reject(RejectReason::INVALID_EXPIRE_TIME, before);
-    if (ev.display_qty != 0 && (ev.display_qty > ev.qty || ev.tif == TimeInForce::IOC ||
-                                ev.tif == TimeInForce::FOK))
+    if (ev.display_qty != 0 && (ev.display_qty > ev.qty || ev.display_qty % rules_.lot_size != 0 ||
+                                ev.tif == TimeInForce::IOC || ev.tif == TimeInForce::FOK))
         return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
 
     Aggressor a{ev.order_id, ev.side, ev.price,     ev.qty,         ev.display_qty, ev.tif,
@@ -489,9 +497,11 @@ MatchResult OrderBook::addStop(const OrderEvent& ev) {
     expireDue(ev.timestamp);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
-    if (ev.price <= 0) return reject(RejectReason::INVALID_PRICE, before);
-    if (ev.type == OrderType::STOP_LIMIT && ev.limit_price <= 0)
-        return reject(RejectReason::INVALID_PRICE, before);
+    if (const RejectReason why = rules_.checkPrice(ev.price); why != RejectReason::NONE)
+        return reject(why, before);
+    if (ev.type == OrderType::STOP_LIMIT)
+        if (const RejectReason why = rules_.checkPrice(ev.limit_price); why != RejectReason::NONE)
+            return reject(why, before);
     if (ev.tif == TimeInForce::GTD) return reject(RejectReason::INVALID_TIME_IN_FORCE, before);
     if (ev.expire_time != 0) return reject(RejectReason::INVALID_EXPIRE_TIME, before);
     if (ev.display_qty != 0) return reject(RejectReason::INVALID_DISPLAY_QUANTITY, before);
@@ -564,8 +574,10 @@ MatchResult OrderBook::replace(const OrderEvent& ev) {
     expireDue(ev.timestamp);
     OrderNode* n = orders_.find(ev.order_id);
     if (n == nullptr || n->type != OrderType::LIMIT) return reject(RejectReason::UNKNOWN_ORDER, before);
-    if (ev.new_qty == 0)    return reject(RejectReason::INVALID_QUANTITY, before);
-    if (ev.new_price <= 0)  return reject(RejectReason::INVALID_PRICE, before);
+    if (const RejectReason why = rules_.checkQty(ev.new_qty); why != RejectReason::NONE)
+        return reject(why, before);
+    if (const RejectReason why = rules_.checkPrice(ev.new_price); why != RejectReason::NONE)
+        return reject(why, before);
     const OrderId new_id = ev.new_order_id;
     if (new_id != n->id && orders_.find(new_id) != nullptr)
         return reject(RejectReason::DUPLICATE_ORDER_ID, before);
@@ -681,8 +693,8 @@ BookState OrderBook::exportState() const {
     return st;
 }
 
-OrderBook OrderBook::fromState(const BookState& st, std::size_t expected_orders) {
-    OrderBook b(st.symbol, std::max(expected_orders, st.orders.size()));
+OrderBook OrderBook::fromState(const BookState& st, std::size_t expected_orders, InstrumentRules rules) {
+    OrderBook b(st.symbol, std::max(expected_orders, st.orders.size()), rules);
     auto fail = [](const OrderInfo& o, const char* why) {
         throw std::invalid_argument("OrderBook::fromState: order " + std::to_string(o.id) + ": " + why);
     };

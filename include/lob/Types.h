@@ -68,7 +68,7 @@ enum class OrderStatus : std::uint8_t {
 
 enum class RejectReason : std::uint8_t {
     NONE,
-    INVALID_QUANTITY,       // qty == 0
+    INVALID_QUANTITY,       // qty == 0, or outside the instrument's min/max
     INVALID_PRICE,          // price / stop price / limit price <= 0
     INVALID_TIME_IN_FORCE,  // e.g. POST_ONLY on a market order
     DUPLICATE_ORDER_ID,     // id collides with a live order (resting or pending stop)
@@ -76,8 +76,11 @@ enum class RejectReason : std::uint8_t {
     POST_ONLY_WOULD_CROSS,  // post-only order would have taken liquidity
     INVALID_DISPLAY_QUANTITY,  // iceberg display qty > qty, or on an order that cannot rest
     INVALID_EXPIRE_TIME,    // GTD without a future expiry, or an expiry on a non-GTD order
+    INVALID_TICK_SIZE,      // a price is not a multiple of the instrument's tick size
+    INVALID_LOT_SIZE,       // a quantity is not a multiple of the instrument's lot size
+    UNKNOWN_SYMBOL,         // the engine only trades configured instruments
 };
-inline constexpr std::size_t kRejectReasonCount = 9;
+inline constexpr std::size_t kRejectReasonCount = 12;
 
 constexpr Side opposite(Side s) noexcept {
     return s == Side::BUY ? Side::SELL : Side::BUY;
@@ -152,6 +155,9 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::POST_ONLY_WOULD_CROSS: return "POST_ONLY_WOULD_CROSS";
         case RejectReason::INVALID_DISPLAY_QUANTITY: return "INVALID_DISPLAY_QUANTITY";
         case RejectReason::INVALID_EXPIRE_TIME:      return "INVALID_EXPIRE_TIME";
+        case RejectReason::INVALID_TICK_SIZE:        return "INVALID_TICK_SIZE";
+        case RejectReason::INVALID_LOT_SIZE:         return "INVALID_LOT_SIZE";
+        case RejectReason::UNKNOWN_SYMBOL:           return "UNKNOWN_SYMBOL";
     }
     return "?";
 }

@@ -34,7 +34,7 @@ public:
         std::vector<EngineCancel> expired;
     };
 
-    explicit ReferenceBook(Symbol sym) : sym_(sym) {}
+    ReferenceBook(Symbol sym, InstrumentRules rules) : sym_(sym), rules_(rules) {}
 
     Result apply(const OrderEvent& ev) {
         trades_.clear();
@@ -136,6 +136,20 @@ private:
                                        [&](const Order& x) { return x.id == o.id; }));
         }
         return out;
+    }
+
+    // Instrument rules, written out independently of InstrumentRules' helpers.
+    RejectReason qtyRule(Qty q) const {
+        if (q == 0) return RejectReason::INVALID_QUANTITY;
+        if (rules_.min_qty != 0 && q < rules_.min_qty) return RejectReason::INVALID_QUANTITY;
+        if (rules_.max_qty != 0 && q > rules_.max_qty) return RejectReason::INVALID_QUANTITY;
+        if (q % rules_.lot_size != 0) return RejectReason::INVALID_LOT_SIZE;
+        return RejectReason::NONE;
+    }
+    RejectReason priceRule(Price p) const {
+        if (p <= 0) return RejectReason::INVALID_PRICE;
+        if (p % rules_.tick_size != 0) return RejectReason::INVALID_TICK_SIZE;
+        return RejectReason::NONE;
     }
 
     bool live(OrderId id) const {
@@ -272,13 +286,14 @@ private:
     Result dispatch(const OrderEvent& ev) {
         switch (ev.type) {
             case OrderType::LIMIT: {
-                if (ev.qty == 0)      return rej(RejectReason::INVALID_QUANTITY);
+                if (const auto why = qtyRule(ev.qty); why != RejectReason::NONE) return rej(why);
                 if (live(ev.order_id)) return rej(RejectReason::DUPLICATE_ORDER_ID);
-                if (ev.price <= 0)    return rej(RejectReason::INVALID_PRICE);
+                if (const auto why = priceRule(ev.price); why != RejectReason::NONE) return rej(why);
                 if (ev.tif == TimeInForce::GTD ? ev.expire_time <= ev.timestamp : ev.expire_time != 0)
                     return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0 &&
-                    (ev.display_qty > ev.qty || ev.tif == TimeInForce::IOC || ev.tif == TimeInForce::FOK))
+                    (ev.display_qty > ev.qty || ev.display_qty % rules_.lot_size != 0 ||
+                     ev.tif == TimeInForce::IOC || ev.tif == TimeInForce::FOK))
                     return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
                 Result r = exec(Incoming{ev.order_id, ev.side, true, ev.price, ev.qty, ev.display_qty,
                                          ev.tif, ev.owner, ev.stp, ev.timestamp, ev.expire_time});
@@ -286,7 +301,7 @@ private:
                 return r;
             }
             case OrderType::MARKET: {
-                if (ev.qty == 0)      return rej(RejectReason::INVALID_QUANTITY);
+                if (const auto why = qtyRule(ev.qty); why != RejectReason::NONE) return rej(why);
                 if (live(ev.order_id)) return rej(RejectReason::DUPLICATE_ORDER_ID);
                 if (ev.tif == TimeInForce::POST_ONLY || ev.tif == TimeInForce::GTD)
                     return rej(RejectReason::INVALID_TIME_IN_FORCE);
@@ -314,8 +329,8 @@ private:
                 std::size_t i = 0;
                 while (i < orders_.size() && orders_[i].id != ev.order_id) ++i;
                 if (i == orders_.size()) return rej(RejectReason::UNKNOWN_ORDER);
-                if (ev.new_qty == 0)    return rej(RejectReason::INVALID_QUANTITY);
-                if (ev.new_price <= 0)  return rej(RejectReason::INVALID_PRICE);
+                if (const auto why = qtyRule(ev.new_qty); why != RejectReason::NONE) return rej(why);
+                if (const auto why = priceRule(ev.new_price); why != RejectReason::NONE) return rej(why);
                 if (ev.new_order_id != ev.order_id && live(ev.new_order_id))
                     return rej(RejectReason::DUPLICATE_ORDER_ID);
                 Order& o = orders_[i];
@@ -338,11 +353,11 @@ private:
             }
             case OrderType::STOP_MARKET:
             case OrderType::STOP_LIMIT: {
-                if (ev.qty == 0)      return rej(RejectReason::INVALID_QUANTITY);
+                if (const auto why = qtyRule(ev.qty); why != RejectReason::NONE) return rej(why);
                 if (live(ev.order_id)) return rej(RejectReason::DUPLICATE_ORDER_ID);
-                if (ev.price <= 0)    return rej(RejectReason::INVALID_PRICE);
-                if (ev.type == OrderType::STOP_LIMIT && ev.limit_price <= 0)
-                    return rej(RejectReason::INVALID_PRICE);
+                if (const auto why = priceRule(ev.price); why != RejectReason::NONE) return rej(why);
+                if (ev.type == OrderType::STOP_LIMIT)
+                    if (const auto why = priceRule(ev.limit_price); why != RejectReason::NONE) return rej(why);
                 if (ev.tif == TimeInForce::GTD) return rej(RejectReason::INVALID_TIME_IN_FORCE);
                 if (ev.expire_time != 0) return rej(RejectReason::INVALID_EXPIRE_TIME);
                 if (ev.display_qty != 0) return rej(RejectReason::INVALID_DISPLAY_QUANTITY);
@@ -364,6 +379,7 @@ private:
     }
 
     Symbol                    sym_;
+    InstrumentRules           rules_;
     std::vector<Order>        orders_;
     std::vector<Stop>         stops_;
     std::vector<Trade>        trades_;
@@ -378,18 +394,18 @@ private:
 // partial fills, multi-level sweeps and stop cascades are all frequent.
 class FlowGenerator {
 public:
-    explicit FlowGenerator(std::uint64_t seed) : rng_(seed) {}
+    FlowGenerator(std::uint64_t seed, InstrumentRules rules) : rng_(seed), rules_(rules) {}
 
     OrderEvent next(Timestamp ts) {
         const int   roll = pct();
         const Side  side = coin() ? Side::BUY : Side::SELL;
         const Price px   = price(95, 105);
-        const Qty   qty  = pct() < 2 ? 0 : static_cast<Qty>(between(1, 20));
+        const Qty   qty  = pct() < 2 ? 0 : lots(between(1, 20));
         const Symbol& s  = th::kSym;
 
         if (roll < 40) {
             OrderEvent e = OrderEvent::limit(ts, s, newId(), side, px, qty, tif());
-            if (pct() < 25) e = e.withDisplay(between(1, qty + 2));   // iceberg (sometimes invalid)
+            if (pct() < 25) e = e.withDisplay(lots(between(1, qty + 2)));   // iceberg (sometimes invalid)
             return owned(expiry(e, ts));
         }
         if (roll < 50) {
@@ -441,9 +457,17 @@ private:
     int  pct()  { return static_cast<int>(rng_() % 100); }
     bool coin() { return (rng_() & 1) != 0; }
     std::uint64_t between(std::uint64_t lo, std::uint64_t hi) { return lo + rng_() % (hi - lo + 1); }
+    // Prices and quantities mostly respect the seed's tick and lot size, so
+    // trading continues under coarse rules; the rest exercise the rejects.
     Price price(Price lo, Price hi) {
         if (pct() == 0) return 0;   // exercise INVALID_PRICE
-        return lo + static_cast<Price>(rng_() % static_cast<std::uint64_t>(hi - lo + 1));
+        Price p = lo + static_cast<Price>(rng_() % static_cast<std::uint64_t>(hi - lo + 1));
+        if (pct() < 90) p -= p % rules_.tick_size;
+        return p;
+    }
+    Qty lots(std::uint64_t q) {
+        if (pct() < 90) q = std::max<Qty>(rules_.lot_size, q - q % rules_.lot_size);
+        return q;
     }
     TimeInForce tif() {
         const int t = pct();
@@ -461,6 +485,7 @@ private:
     }
 
     std::mt19937_64      rng_;
+    InstrumentRules      rules_;
     OrderId              next_id_{1};
     std::vector<OrderId> used_;
 };
@@ -473,6 +498,18 @@ std::string describe(const OrderEvent& ev) {
        << " display=" << ev.display_qty << " owner=" << ev.owner << " stp=" << ev.stp
        << " expire=" << ev.expire_time;
     return os.str();
+}
+
+// Each seed trades under one of four rule sets, from unrestricted to coarse.
+InstrumentRules rulesForSeed(std::uint64_t seed) {
+    InstrumentRules r;
+    switch (seed % 4) {
+        case 1: r.tick_size = 2; break;
+        case 2: r.lot_size = 2; r.max_qty = 16; break;
+        case 3: r.tick_size = 5; r.lot_size = 3; r.min_qty = 3; break;
+        default: break;
+    }
+    return r;
 }
 
 bool sameTop(const TOBUpdate& a, const TOBUpdate& b) {
@@ -490,9 +527,10 @@ TEST(fuzz_order_book_matches_reference_model) {
     std::uint64_t total_trades = 0, total_rejects = 0, total_ops = 0, total_stp = 0,
                   total_refills = 0, total_expired = 0;
     for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
-        OrderBook     book(th::kSym, 64);
-        ReferenceBook ref(th::kSym);
-        FlowGenerator gen(seed);
+        const InstrumentRules rules = rulesForSeed(seed);
+        OrderBook     book(th::kSym, 64, rules);
+        ReferenceBook ref(th::kSym, rules);
+        FlowGenerator gen(seed, rules);
 
         for (int step = 0; step < kOps; ++step) {
             const auto       ts       = static_cast<Timestamp>(step + 1);

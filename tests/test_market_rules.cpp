@@ -1,8 +1,13 @@
-// Market rules: good-till-date expiry.
+// Market rules: good-till-date expiry, instrument rules.
 
 #include "helpers.h"
 
 #include "lob/MatchingEngine.h"
+#include "lob/MessageParser.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 using namespace lob;
 using namespace th;
@@ -219,4 +224,133 @@ TEST(gtd_engine_expiry_helpers) {
     r = engine.processEvent(OrderEvent::expire(70, "ZZZ"));
     ASSERT_EQ(r.status, OrderStatus::ACTIVE);
     ASSERT_EQ(engine.bookCount(), 3u);
+}
+
+// ─── Instrument rules ────────────────────────────────────────────────────────
+
+namespace {
+
+InstrumentRules coarse() {
+    InstrumentRules r;
+    r.tick_size = 5;     // 0.05
+    r.lot_size  = 10;
+    r.min_qty   = 20;
+    r.max_qty   = 1000;
+    return r;
+}
+
+}  // namespace
+
+TEST(rules_reject_off_tick_prices_everywhere) {
+    OrderBook book(kSym, 64, coarse());
+    ASSERT_EQ(book.addLimit(buy(1, 10002, 20)).reject_reason, RejectReason::INVALID_TICK_SIZE);
+    ASSERT_EQ(book.addLimit(buy(1, 0, 20)).reject_reason, RejectReason::INVALID_PRICE);
+    ASSERT_EQ(book.addStop(stopMkt(2, Side::BUY, 10101, 20)).reject_reason, RejectReason::INVALID_TICK_SIZE);
+    ASSERT_EQ(book.addStop(stopLmt(3, Side::BUY, 10100, 10107, 20)).reject_reason,
+              RejectReason::INVALID_TICK_SIZE);
+    ASSERT_TRUE(book.addLimit(buy(4, 10000, 20)).accepted());
+    ASSERT_EQ(book.replace(replace(4, 5, 10001, 20)).reject_reason, RejectReason::INVALID_TICK_SIZE);
+    ASSERT_TRUE(book.replace(replace(4, 5, 10005, 20)).accepted());
+    ASSERT_VALID(book);
+}
+
+TEST(rules_reject_off_lot_and_out_of_range_quantities) {
+    OrderBook book(kSym, 64, coarse());
+    ASSERT_EQ(book.addLimit(buy(1, 10000, 25)).reject_reason, RejectReason::INVALID_LOT_SIZE);
+    ASSERT_EQ(book.addLimit(buy(1, 10000, 10)).reject_reason, RejectReason::INVALID_QUANTITY);    // < min
+    ASSERT_EQ(book.addLimit(buy(1, 10000, 1010)).reject_reason, RejectReason::INVALID_QUANTITY);  // > max
+    ASSERT_EQ(book.addMarket(mktBuy(2, 33)).reject_reason, RejectReason::INVALID_LOT_SIZE);
+    ASSERT_EQ(book.addStop(stopMkt(3, Side::SELL, 9900, 25)).reject_reason, RejectReason::INVALID_LOT_SIZE);
+    // Iceberg display sizes must be whole lots too.
+    ASSERT_EQ(book.addLimit(buy(4, 10000, 100).withDisplay(15)).reject_reason,
+              RejectReason::INVALID_DISPLAY_QUANTITY);
+    ASSERT_TRUE(book.addLimit(buy(4, 10000, 100).withDisplay(20)).accepted());
+    ASSERT_EQ(book.replace(replace(4, 4, 10000, 55)).reject_reason, RejectReason::INVALID_LOT_SIZE);
+    ASSERT_TRUE(book.replace(replace(4, 4, 10000, 50)).accepted());
+    ASSERT_VALID(book);
+}
+
+TEST(rules_must_be_self_consistent) {
+    InstrumentRules r;
+    r.tick_size = 0;
+    ASSERT_FALSE(r.valid());
+    r = InstrumentRules{};
+    r.lot_size = 10;
+    r.min_qty  = 15;   // not a lot multiple
+    ASSERT_FALSE(r.valid());
+    r.min_qty = 100;
+    r.max_qty = 50;    // min > max
+    ASSERT_FALSE(r.valid());
+    bool threw = false;
+    try {
+        OrderBook book(kSym, 64, r);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+}
+
+TEST(engine_applies_per_symbol_rules_and_can_refuse_unknown_symbols) {
+    MatchingEngine engine;
+    engine.setInstrument("ES", coarse());
+    // Unknown symbols trade under the defaults while allowed.
+    ASSERT_TRUE(engine.processEvent(OrderEvent::limit(1, "ZZZ", 1, Side::BUY, 10001, 1)).accepted());
+    ASSERT_EQ(engine.processEvent(OrderEvent::limit(2, "ES", 2, Side::BUY, 10001, 20)).reject_reason,
+              RejectReason::INVALID_TICK_SIZE);
+    engine.setAllowUnknownSymbols(false);
+    ASSERT_EQ(engine.processEvent(OrderEvent::limit(3, "NEW", 3, Side::BUY, 10000, 1)).reject_reason,
+              RejectReason::UNKNOWN_SYMBOL);
+    ASSERT_EQ(engine.processEvent(OrderEvent::cancel(4, "NEW", 3)).reject_reason, RejectReason::UNKNOWN_SYMBOL);
+    ASSERT_TRUE(engine.getBook("NEW") == nullptr);
+    // A book that already exists keeps working.
+    ASSERT_TRUE(engine.processEvent(OrderEvent::limit(5, "ZZZ", 5, Side::BUY, 10000, 1)).accepted());
+    // Rules can be changed for an existing book; they apply to new orders only.
+    InstrumentRules lots;
+    lots.lot_size = 5;
+    engine.setInstrument("ZZZ", lots);
+    ASSERT_EQ(engine.processEvent(OrderEvent::limit(6, "ZZZ", 6, Side::BUY, 10000, 1)).reject_reason,
+              RejectReason::INVALID_LOT_SIZE);
+    ASSERT_EQ(engine.getBook("ZZZ")->orderCount(), 2u);
+}
+
+TEST(instrument_lines_parse_and_report_errors) {
+    using Kind = MessageParser::LineResult::Kind;
+    auto r = MessageParser::parseInstrumentLine("ES, 0.25, 1, max_qty=500, min_qty=1");
+    ASSERT_TRUE(r.kind == Kind::EVENT);
+    ASSERT_EQ(r.instrument.symbol, Symbol("ES"));
+    ASSERT_EQ(r.instrument.rules.tick_size, 25);
+    ASSERT_EQ(r.instrument.rules.lot_size, 1u);
+    ASSERT_EQ(r.instrument.rules.max_qty, 500u);
+    ASSERT_EQ(r.instrument.rules.min_qty, 1u);
+    ASSERT_TRUE(MessageParser::parseInstrumentLine("# comment").kind == Kind::SKIP);
+    struct Case { const char* line; const char* reason; };
+    const Case cases[] = {
+        {"ES,0.25", "expected symbol,tick_size,lot_size"},
+        {"ES,0,1", "invalid tick size"},
+        {"ES,0.001,1", "invalid tick size"},
+        {"ES,0.25,0", "invalid lot size"},
+        {"ES,0.25,10,min_qty=5", "inconsistent rules (min/max must be lot multiples, min <= max)"},
+        {"ES,0.25,1,colour=red", "unknown instrument attribute"},
+        {"ES,0.25,1,max_qty", "expected attr=value"},
+    };
+    for (const auto& c : cases) {
+        const auto x = MessageParser::parseInstrumentLine(c.line);
+        if (x.kind != Kind::INVALID) FAIL("accepted: " << c.line);
+        if (x.error != c.reason) FAIL(c.line << "\n  reason: " << x.error << "\n  wanted: " << c.reason);
+    }
+}
+
+TEST(instruments_file_flags_duplicates) {
+    const auto path = (std::filesystem::temp_directory_path() / "lob_instruments_test.csv").string();
+    {
+        std::ofstream out(path);
+        out << "# symbol,tick,lot\nAAPL,0.01,1\nES,0.25,1\n\nAAPL,0.05,1\nBAD,x,1\n";
+    }
+    const auto parsed = MessageParser::parseInstrumentsFile(path);
+    std::remove(path.c_str());
+    ASSERT_EQ(parsed.instruments.size(), 2u);
+    ASSERT_EQ(parsed.errors.size(), 2u);
+    ASSERT_EQ(parsed.errors[0].line, 5u);
+    ASSERT_EQ(parsed.errors[0].message, std::string("duplicate symbol"));
+    ASSERT_EQ(parsed.errors[1].line, 6u);
 }

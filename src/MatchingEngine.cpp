@@ -24,10 +24,28 @@ OrderBook* MatchingEngine::getBook(std::string_view symbol) noexcept {
     return Symbol::tryParse(symbol, s) ? getBook(s) : nullptr;
 }
 
+const InstrumentRules& MatchingEngine::rulesFor(const Symbol& symbol) const noexcept {
+    const auto it = instruments_.find(symbol);
+    return it == instruments_.end() ? default_rules_ : it->second;
+}
+
+void MatchingEngine::setInstrument(const Symbol& symbol, const InstrumentRules& rules) {
+    if (!rules.valid()) throw std::invalid_argument("MatchingEngine::setInstrument: invalid rules for " + symbol.str());
+    instruments_[symbol] = rules;
+    if (OrderBook* book = getBook(symbol)) book->setRules(rules);
+}
+
+void MatchingEngine::setDefaultRules(const InstrumentRules& rules) {
+    if (!rules.valid()) throw std::invalid_argument("MatchingEngine::setDefaultRules: invalid rules");
+    default_rules_ = rules;
+    for (auto& [sym, book] : books_)
+        if (instruments_.count(sym) == 0) book->setRules(rules);
+}
+
 OrderBook& MatchingEngine::getOrCreateBook(const Symbol& symbol) {
     if (OrderBook* book = getBook(symbol)) return *book;
-    auto [it, inserted] =
-        books_.emplace(symbol, std::make_unique<OrderBook>(symbol, expected_orders_));
+    auto [it, inserted] = books_.emplace(
+        symbol, std::make_unique<OrderBook>(symbol, expected_orders_, rulesFor(symbol)));
     (void)inserted;
     cached_symbol_ = symbol;
     cached_book_   = it->second.get();
@@ -48,7 +66,8 @@ void MatchingEngine::restoreBook(const BookState& state) {
     if (books_.count(state.symbol) != 0)
         throw std::invalid_argument("MatchingEngine::restoreBook: book already exists for " +
                                     state.symbol.str());
-    auto book = std::make_unique<OrderBook>(OrderBook::fromState(state, expected_orders_));
+    auto book = std::make_unique<OrderBook>(
+        OrderBook::fromState(state, expected_orders_, rulesFor(state.symbol)));
     books_.emplace(state.symbol, std::move(book));
 }
 
@@ -81,6 +100,12 @@ void MatchingEngine::clear() noexcept {
 MatchResult MatchingEngine::processEvent(const OrderEvent& event) {
     OrderBook* book = getBook(event.symbol);
     if (book == nullptr) {
+        if (!allow_unknown_ && instruments_.count(event.symbol) == 0) {
+            MatchResult r;
+            r.status        = OrderStatus::REJECTED;
+            r.reject_reason = RejectReason::UNKNOWN_SYMBOL;
+            return r;
+        }
         if (event.type == OrderType::EXPIRE) return MatchResult{};   // nothing can expire
         if (event.type == OrderType::CANCEL || event.type == OrderType::REPLACE) {
             MatchResult r;

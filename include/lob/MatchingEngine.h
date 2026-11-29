@@ -30,6 +30,20 @@ public:
     void setTradeHandler(TradeHandler h) { trade_handler_ = std::move(h); }
     void setTOBHandler  (TOBHandler   h) { tob_handler_   = std::move(h); }
 
+    // ── Reference data ────────────────────────────────────────────────────────
+    // Rules for one symbol (applied to its book now or when it is created),
+    // and for any symbol without its own.  Throw std::invalid_argument if the
+    // rules are not valid().
+    void setInstrument(const Symbol& symbol, const InstrumentRules& rules);
+    void setDefaultRules(const InstrumentRules& rules);
+    // With false, events for a symbol that has neither a book nor its own
+    // rules are rejected with UNKNOWN_SYMBOL instead of creating a book.
+    void setAllowUnknownSymbols(bool allow) noexcept { allow_unknown_ = allow; }
+    [[nodiscard]] const InstrumentRules& rulesFor(const Symbol& symbol) const noexcept;
+    [[nodiscard]] bool                   isConfigured(const Symbol& symbol) const noexcept {
+        return instruments_.count(symbol) != 0;
+    }
+
     // Processes one event.  A CANCEL or REPLACE for a symbol with no book is
     // rejected with UNKNOWN_ORDER; an EXPIRE for one is a no-op.  The returned
     // trades view is valid until the next event for the same symbol.
@@ -61,6 +75,9 @@ public:
 private:
     // unique_ptr keeps each book at a stable address across rehashes.
     std::unordered_map<Symbol, std::unique_ptr<OrderBook>, SymbolHash> books_;
+    std::unordered_map<Symbol, InstrumentRules, SymbolHash>            instruments_;
+    InstrumentRules default_rules_;
+    bool            allow_unknown_{true};
     std::size_t  expected_orders_;
     Symbol       cached_symbol_;            // one-entry cache: consecutive events
     OrderBook*   cached_book_{nullptr};     // usually hit the same book
