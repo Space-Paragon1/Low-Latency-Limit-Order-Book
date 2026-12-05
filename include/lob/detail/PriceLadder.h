@@ -27,14 +27,19 @@ struct alignas(64) OrderNode {
     Side        side{Side::BUY};
     OrderType   type{OrderType::LIMIT};
     TimeInForce tif{TimeInForce::GTC};
+    StpMode     stp{StpMode::NONE};    // applied when this order aggresses (replace, stop release)
+    OwnerId     owner{0};              // self-trade prevention identity; 0 = anonymous
 };
 static_assert(sizeof(OrderNode) == 64, "OrderNode should occupy exactly one cache line");
 
-// All orders at one price, in time priority.  total_qty is maintained
-// incrementally so top-of-book quantity is O(1).
+// All orders at one price, in time priority.  total_qty (displayed) and
+// hidden_qty (iceberg reserve) are maintained incrementally so top-of-book
+// quantity is O(1).  pushBack/unlink maintain total_qty only; the book owns
+// hidden_qty.
 struct PriceLevel {
     Price         price{0};
     Qty           total_qty{0};
+    Qty           hidden_qty{0};
     OrderNode*    head{nullptr};
     OrderNode*    tail{nullptr};
     std::uint32_t order_count{0};

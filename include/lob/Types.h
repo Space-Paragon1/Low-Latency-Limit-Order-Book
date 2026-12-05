@@ -16,6 +16,7 @@ using OrderId   = std::uint64_t;
 using Price     = std::int64_t;    // integer ticks: 1 tick = 0.01, so 150.25 → 15025
 using Qty       = std::uint64_t;
 using Timestamp = std::uint64_t;   // nanoseconds, any monotonic origin
+using OwnerId   = std::uint32_t;   // trading participant (session/firm); 0 = anonymous
 
 inline constexpr Price kTicksPerUnit = 100;
 
@@ -29,6 +30,11 @@ enum class OrderType : std::uint8_t {
     REPLACE,
     STOP_MARKET,   // releases a market order once the stop price trades
     STOP_LIMIT,    // releases a limit order once the stop price trades
+    // Administrative events (no order id): part of the sequenced input stream
+    // so that replaying a journal reproduces them exactly.
+    EXPIRE,        // remove every GTD order whose expiry is <= the event timestamp
+    HALT,          // stop trading the symbol: only cancels (and expiries) are accepted
+    RESUME,        // resume trading after a halt
 };
 
 enum class TimeInForce : std::uint8_t {
@@ -36,26 +42,56 @@ enum class TimeInForce : std::uint8_t {
     IOC,        // immediate-or-cancel: take what is available, cancel the rest
     FOK,        // fill-or-kill: fill the whole quantity immediately or do nothing
     POST_ONLY,  // maker-only: rejected if any part would execute on entry
+    GTD,        // good-till-date: like GTC, but expires at OrderEvent::expire_time
+};
+
+// Highest enumerator of each enum that is written to files or the wire.
+// Decoders reject anything above these.
+inline constexpr OrderType   kLastOrderType   = OrderType::RESUME;
+inline constexpr TimeInForce kLastTimeInForce = TimeInForce::GTD;
+
+// Self-trade prevention: what happens when an incoming order would execute
+// against a resting order with the same (non-zero) owner.  The incoming
+// order's mode decides.
+enum class StpMode : std::uint8_t {
+    NONE,              // self-trades are allowed
+    CANCEL_RESTING,    // cancel the resting order and keep matching ("cancel oldest")
+    CANCEL_AGGRESSOR,  // cancel the incoming order's remaining quantity ("cancel newest")
+    CANCEL_BOTH,       // cancel the resting order and the incoming remainder
 };
 
 enum class OrderStatus : std::uint8_t {
     ACTIVE,            // working (resting limit or pending stop), nothing filled
     PARTIALLY_FILLED,  // some quantity filled, remainder resting
     FILLED,            // fully executed
-    CANCELLED,         // removed: user cancel, or unfilled IOC/FOK/market remainder
+    CANCELLED,         // removed: user cancel, unfilled IOC/FOK/market remainder, or STP
     REJECTED,          // not accepted; see RejectReason
 };
 
 enum class RejectReason : std::uint8_t {
     NONE,
-    INVALID_QUANTITY,       // qty == 0
+    INVALID_QUANTITY,       // qty == 0, or outside the instrument's min/max
     INVALID_PRICE,          // price / stop price / limit price <= 0
     INVALID_TIME_IN_FORCE,  // e.g. POST_ONLY on a market order
     DUPLICATE_ORDER_ID,     // id collides with a live order (resting or pending stop)
     UNKNOWN_ORDER,          // cancel/replace target is not live
     POST_ONLY_WOULD_CROSS,  // post-only order would have taken liquidity
+    INVALID_DISPLAY_QUANTITY,  // iceberg display qty > qty, or on an order that cannot rest
+    INVALID_EXPIRE_TIME,    // GTD without a future expiry, or an expiry on a non-GTD order
+    INVALID_TICK_SIZE,      // a price is not a multiple of the instrument's tick size
+    INVALID_LOT_SIZE,       // a quantity is not a multiple of the instrument's lot size
+    UNKNOWN_SYMBOL,         // the engine only trades configured instruments
+    PRICE_OUT_OF_BAND,      // an aggressive limit price beyond the instrument's price band
+    MARKET_HALTED,          // the symbol is halted: only cancels are accepted
 };
-inline constexpr std::size_t kRejectReasonCount = 7;
+inline constexpr std::size_t kRejectReasonCount = 14;
+
+enum class TradingStatus : std::uint8_t { TRADING, HALTED };
+enum class HaltReason : std::uint8_t {
+    NONE,              // trading
+    ADMIN,             // a HALT event
+    CIRCUIT_BREAKER,   // a trade too far from the session reference price
+};
 
 constexpr Side opposite(Side s) noexcept {
     return s == Side::BUY ? Side::SELL : Side::BUY;
@@ -63,6 +99,11 @@ constexpr Side opposite(Side s) noexcept {
 
 constexpr bool isStop(OrderType t) noexcept {
     return t == OrderType::STOP_MARKET || t == OrderType::STOP_LIMIT;
+}
+
+// Administrative events carry no order and are never rejected for order reasons.
+constexpr bool isAdmin(OrderType t) noexcept {
+    return t == OrderType::EXPIRE || t == OrderType::HALT || t == OrderType::RESUME;
 }
 
 constexpr std::string_view toString(Side s) noexcept {
@@ -77,6 +118,9 @@ constexpr std::string_view toString(OrderType t) noexcept {
         case OrderType::REPLACE:     return "REPLACE";
         case OrderType::STOP_MARKET: return "STOP_MARKET";
         case OrderType::STOP_LIMIT:  return "STOP_LIMIT";
+        case OrderType::EXPIRE:      return "EXPIRE";
+        case OrderType::HALT:        return "HALT";
+        case OrderType::RESUME:      return "RESUME";
     }
     return "?";
 }
@@ -87,6 +131,17 @@ constexpr std::string_view toString(TimeInForce t) noexcept {
         case TimeInForce::IOC:       return "IOC";
         case TimeInForce::FOK:       return "FOK";
         case TimeInForce::POST_ONLY: return "POST_ONLY";
+        case TimeInForce::GTD:       return "GTD";
+    }
+    return "?";
+}
+
+constexpr std::string_view toString(StpMode m) noexcept {
+    switch (m) {
+        case StpMode::NONE:             return "NONE";
+        case StpMode::CANCEL_RESTING:   return "CANCEL_RESTING";
+        case StpMode::CANCEL_AGGRESSOR: return "CANCEL_AGGRESSOR";
+        case StpMode::CANCEL_BOTH:      return "CANCEL_BOTH";
     }
     return "?";
 }
@@ -111,6 +166,26 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::DUPLICATE_ORDER_ID:    return "DUPLICATE_ORDER_ID";
         case RejectReason::UNKNOWN_ORDER:         return "UNKNOWN_ORDER";
         case RejectReason::POST_ONLY_WOULD_CROSS: return "POST_ONLY_WOULD_CROSS";
+        case RejectReason::INVALID_DISPLAY_QUANTITY: return "INVALID_DISPLAY_QUANTITY";
+        case RejectReason::INVALID_EXPIRE_TIME:      return "INVALID_EXPIRE_TIME";
+        case RejectReason::INVALID_TICK_SIZE:        return "INVALID_TICK_SIZE";
+        case RejectReason::INVALID_LOT_SIZE:         return "INVALID_LOT_SIZE";
+        case RejectReason::UNKNOWN_SYMBOL:           return "UNKNOWN_SYMBOL";
+        case RejectReason::PRICE_OUT_OF_BAND:        return "PRICE_OUT_OF_BAND";
+        case RejectReason::MARKET_HALTED:            return "MARKET_HALTED";
+    }
+    return "?";
+}
+
+constexpr std::string_view toString(TradingStatus s) noexcept {
+    return s == TradingStatus::TRADING ? "TRADING" : "HALTED";
+}
+
+constexpr std::string_view toString(HaltReason r) noexcept {
+    switch (r) {
+        case HaltReason::NONE:            return "NONE";
+        case HaltReason::ADMIN:           return "ADMIN";
+        case HaltReason::CIRCUIT_BREAKER: return "CIRCUIT_BREAKER";
     }
     return "?";
 }
@@ -118,8 +193,11 @@ constexpr std::string_view toString(RejectReason r) noexcept {
 std::ostream& operator<<(std::ostream& os, Side s);
 std::ostream& operator<<(std::ostream& os, OrderType t);
 std::ostream& operator<<(std::ostream& os, TimeInForce t);
+std::ostream& operator<<(std::ostream& os, StpMode m);
 std::ostream& operator<<(std::ostream& os, OrderStatus s);
 std::ostream& operator<<(std::ostream& os, RejectReason r);
+std::ostream& operator<<(std::ostream& os, TradingStatus s);
+std::ostream& operator<<(std::ostream& os, HaltReason r);
 
 // ─── Symbol ───────────────────────────────────────────────────────────────────
 // Fixed-capacity instrument name (up to 16 bytes, zero-padded).  Trivially
@@ -208,6 +286,14 @@ struct Trade {
     friend bool operator!=(const Trade& a, const Trade& b) noexcept { return !(a == b); }
 };
 
+// A book's trading status changed (halt or resume).
+struct StatusUpdate {
+    Timestamp     timestamp{0};
+    Symbol        symbol;
+    TradingStatus status{TradingStatus::TRADING};
+    HaltReason    reason{HaltReason::NONE};
+};
+
 struct TOBUpdate {
     Timestamp timestamp{0};
     Symbol    symbol;
@@ -217,38 +303,66 @@ struct TOBUpdate {
     Qty       best_ask_qty{0};     // aggregate qty at the best ask
 };
 
-// Non-owning view over the trades produced by one book operation.
-class TradeSpan {
-public:
-    constexpr TradeSpan() noexcept = default;
-    constexpr TradeSpan(const Trade* data, std::size_t size) noexcept : data_(data), size_(size) {}
+// A working order removed by the book itself rather than by its owner: by
+// self-trade prevention, or because its GTD expiry passed.  `qty` is the open
+// quantity removed (incl. hidden).
+struct EngineCancel {
+    OrderId order_id{0};
+    Qty     qty{0};
 
-    [[nodiscard]] constexpr const Trade* begin() const noexcept { return data_; }
-    [[nodiscard]] constexpr const Trade* end()   const noexcept { return data_ + size_; }
-    [[nodiscard]] constexpr std::size_t  size()  const noexcept { return size_; }
-    [[nodiscard]] constexpr bool         empty() const noexcept { return size_ == 0; }
-    [[nodiscard]] constexpr const Trade& operator[](std::size_t i) const noexcept { return data_[i]; }
-    [[nodiscard]] constexpr const Trade& front() const noexcept { return data_[0]; }
-    [[nodiscard]] constexpr const Trade& back()  const noexcept { return data_[size_ - 1]; }
+    friend bool operator==(const EngineCancel& a, const EngineCancel& b) noexcept {
+        return a.order_id == b.order_id && a.qty == b.qty;
+    }
+    friend bool operator!=(const EngineCancel& a, const EngineCancel& b) noexcept { return !(a == b); }
+};
+
+// Non-owning view over a contiguous run of book outputs.
+template <class T>
+class Span {
+public:
+    constexpr Span() noexcept = default;
+    constexpr Span(const T* data, std::size_t size) noexcept : data_(data), size_(size) {}
+
+    [[nodiscard]] constexpr const T*    begin() const noexcept { return data_; }
+    [[nodiscard]] constexpr const T*    end()   const noexcept { return data_ + size_; }
+    [[nodiscard]] constexpr std::size_t size()  const noexcept { return size_; }
+    [[nodiscard]] constexpr bool        empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] constexpr const T& operator[](std::size_t i) const noexcept { return data_[i]; }
+    [[nodiscard]] constexpr const T& front() const noexcept { return data_[0]; }
+    [[nodiscard]] constexpr const T& back()  const noexcept { return data_[size_ - 1]; }
 
 private:
-    const Trade* data_{nullptr};
-    std::size_t  size_{0};
+    const T*    data_{nullptr};
+    std::size_t size_{0};
 };
+
+using TradeSpan  = Span<Trade>;
+using CancelSpan = Span<EngineCancel>;
 
 // Outcome of one OrderBook / MatchingEngine operation.
 //
 // `trades` contains every execution caused by the call, including those of
-// stop orders it triggered.  It points into a buffer owned by the book and is
-// valid until the next mutating call on the same book; copy it out if you need
-// it longer.
+// stop orders it triggered; `stp_cancels` lists resting orders that
+// self-trade prevention removed; `expired` lists GTD orders whose expiry had
+// passed when the event arrived.  Expiry runs first, before the event itself
+// is applied (so an expired order never trades), and is reported even when
+// the event is then rejected.  All three point into buffers owned by the book
+// and are valid until the next mutating call on the same book; copy them out
+// if you need them longer.
+//
+// Administrative events (EXPIRE, HALT, RESUME) report status ACTIVE.
+// `status_changed` is set when the book halted (by a HALT event or the
+// circuit breaker) or resumed.
 struct MatchResult {
     OrderStatus  status{OrderStatus::ACTIVE};   // final state of the submitted order
     RejectReason reject_reason{RejectReason::NONE};
     Qty          filled_qty{0};                 // qty of the submitted order executed
-    Qty          leaves_qty{0};                 // qty of the submitted order still working
+    Qty          leaves_qty{0};                 // qty still working, incl. iceberg reserve
     TradeSpan    trades;
+    CancelSpan   stp_cancels;
+    CancelSpan   expired;                       // GTD orders expired by this event's time
     bool         tob_changed{false};            // best bid/ask price or qty changed
+    bool         status_changed{false};         // trading status changed (see OrderBook::status())
 
     [[nodiscard]] bool accepted() const noexcept { return status != OrderStatus::REJECTED; }
 };

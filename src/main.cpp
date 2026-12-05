@@ -29,9 +29,11 @@ void usage(const char* prog) {
         << "  tob_out.csv     top-of-book updates (one row per change)\n"
         << "\n"
         << "Options:\n"
-        << "  --strict        exit with status 2 if the input has malformed lines\n"
-        << "  --quiet         only print the summary\n"
-        << "  -h, --help      show this help\n";
+        << "  --instruments FILE  per-symbol rules (tick/lot size, ...); only listed\n"
+        << "                      symbols trade, others are rejected UNKNOWN_SYMBOL\n"
+        << "  --strict            exit with status 2 if an input file has malformed lines\n"
+        << "  --quiet             only print the summary\n"
+        << "  -h, --help          show this help\n";
 }
 
 void ensureParentDir(const std::string& file) {
@@ -42,8 +44,9 @@ void ensureParentDir(const std::string& file) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    bool strict = false;
-    bool quiet  = false;
+    bool        strict = false;
+    bool        quiet  = false;
+    std::string instruments_path;
     std::vector<std::string> paths;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -53,6 +56,13 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--strict")      strict = true;
         else if (arg == "--quiet")  quiet = true;
+        else if (arg == "--instruments") {
+            if (i + 1 >= argc) {
+                usage(argv[0]);
+                return 1;
+            }
+            instruments_path = argv[++i];
+        }
         else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "unknown option: " << arg << "\n\n";
             usage(argv[0]);
@@ -102,6 +112,24 @@ int main(int argc, char* argv[]) {
     }
 
     lob::MatchingEngine engine;
+    if (!instruments_path.empty()) {
+        lob::MessageParser::ParsedInstruments ins;
+        try {
+            ins = lob::MessageParser::parseInstrumentsFile(instruments_path);
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR] " << e.what() << '\n';
+            return 1;
+        }
+        for (const auto& err : ins.errors)
+            std::cerr << "[WARN ] " << instruments_path << ':' << err.line << ": " << err.message
+                      << "  | " << err.text << '\n';
+        if (strict && !ins.errors.empty()) {
+            std::cerr << "[ERROR] " << ins.errors.size() << " bad instrument line(s); aborting (--strict)\n";
+            return 2;
+        }
+        for (const auto& i : ins.instruments) engine.setInstrument(i.symbol, i.rules);
+        engine.setAllowUnknownSymbols(false);
+    }
     engine.setTradeHandler([&](const lob::Trade& t) { publisher->onTrade(t); });
     engine.setTOBHandler([&](const lob::TOBUpdate& u) { publisher->onTOB(u); });
 

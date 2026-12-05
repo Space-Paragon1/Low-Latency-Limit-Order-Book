@@ -46,9 +46,11 @@ bool parseSide(std::string_view s, Side& out) noexcept {
 }
 
 bool parseType(std::string_view s, OrderType& out) noexcept {
-    constexpr std::array<OrderType, 6> all = {OrderType::LIMIT,  OrderType::MARKET,
+    constexpr std::array<OrderType, 9> all = {OrderType::LIMIT,  OrderType::MARKET,
                                               OrderType::CANCEL, OrderType::REPLACE,
-                                              OrderType::STOP_MARKET, OrderType::STOP_LIMIT};
+                                              OrderType::STOP_MARKET, OrderType::STOP_LIMIT,
+                                              OrderType::EXPIRE, OrderType::HALT,
+                                              OrderType::RESUME};
     for (const OrderType t : all) {
         if (iequals(s, toString(t))) {
             out = t;
@@ -59,11 +61,24 @@ bool parseType(std::string_view s, OrderType& out) noexcept {
 }
 
 bool parseTif(std::string_view s, TimeInForce& out) noexcept {
-    constexpr std::array<TimeInForce, 4> all = {TimeInForce::GTC, TimeInForce::IOC,
-                                                TimeInForce::FOK, TimeInForce::POST_ONLY};
+    constexpr std::array<TimeInForce, 5> all = {TimeInForce::GTC, TimeInForce::IOC,
+                                                TimeInForce::FOK, TimeInForce::POST_ONLY,
+                                                TimeInForce::GTD};
     for (const TimeInForce t : all) {
         if (iequals(s, toString(t))) {
             out = t;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parseStp(std::string_view s, StpMode& out) noexcept {
+    constexpr std::array<StpMode, 4> all = {StpMode::NONE, StpMode::CANCEL_RESTING,
+                                            StpMode::CANCEL_AGGRESSOR, StpMode::CANCEL_BOTH};
+    for (const StpMode m : all) {
+        if (iequals(s, toString(m))) {
+            out = m;
             return true;
         }
     }
@@ -141,7 +156,7 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
     line = trim(line);
     if (line.empty() || line.front() == '#') return {};
 
-    std::array<std::string_view, 10> f{};
+    std::array<std::string_view, 13> f{};
     std::size_t n = 0;
     for (std::size_t start = 0;;) {
         const std::size_t comma = line.find(',', start);
@@ -150,7 +165,13 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
         if (comma == std::string_view::npos) break;
         start = comma + 1;
     }
-    if (n < 7) return invalid("expected at least 7 fields");
+    OrderType  peek{};
+    const bool admin = parseType(f[2], peek) && isAdmin(peek);
+    if (n < 7 && !admin) return invalid("expected at least 7 fields");
+
+    // Optional trailing key=value attributes follow the positional fields.
+    const std::size_t total = n;
+    while (n > 7 && f[n - 1].find('=') != std::string_view::npos) --n;
 
     LineResult  r;
     OrderEvent& ev = r.event;
@@ -160,6 +181,10 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
     if (f[1].empty() || !Symbol::tryParse(f[1], ev.symbol))
         return invalid("invalid symbol (must be 1-16 characters)");
     if (!parseType(f[2], ev.type)) return invalid("unknown order type");
+    if (isAdmin(ev.type)) {
+        if (total != 3) return invalid("administrative events take exactly 3 fields");
+        return r;
+    }
     if (!parseUnsigned(f[3], ev.order_id)) return invalid("invalid order id");
 
     auto side = [&]() { return parseSide(f[4], ev.side); };
@@ -208,8 +233,111 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
             if (!qty())                       return invalid("invalid quantity");
             if (!price_at(7, ev.limit_price)) return invalid("invalid limit price");
             break;
+        case OrderType::EXPIRE:
+        case OrderType::HALT:
+        case OrderType::RESUME:
+            break;   // handled above
+    }
+
+    if (total > n && (ev.type == OrderType::CANCEL || ev.type == OrderType::REPLACE))
+        return invalid("attributes are not allowed on CANCEL/REPLACE");
+    for (std::size_t i = n; i < total; ++i) {
+        const std::size_t      eq  = f[i].find('=');
+        const std::string_view key = trim(f[i].substr(0, eq));
+        const std::string_view val = trim(f[i].substr(eq + 1));
+        if (iequals(key, "DISPLAY")) {
+            if (!parseUnsigned(val, ev.display_qty)) return invalid("invalid display quantity");
+        } else if (iequals(key, "OWNER")) {
+            if (!parseUnsigned(val, ev.owner)) return invalid("invalid owner");
+        } else if (iequals(key, "STP")) {
+            if (!parseStp(val, ev.stp)) return invalid("invalid stp mode");
+        } else if (iequals(key, "EXPIRE")) {
+            if (!parseUnsigned(val, ev.expire_time)) return invalid("invalid expire time");
+        } else {
+            return invalid("unknown order attribute");
+        }
     }
     return r;
+}
+
+// ─── Instruments ──────────────────────────────────────────────────────────────
+
+MessageParser::InstrumentLine MessageParser::parseInstrumentLine(std::string_view line) {
+    InstrumentLine out;
+    auto bad = [&](std::string_view why) {
+        out.kind  = Kind::INVALID;
+        out.error = why;
+        return out;
+    };
+    line = trim(line);
+    if (line.empty() || line.front() == '#') return out;
+
+    std::array<std::string_view, 12> f{};
+    std::size_t n = 0;
+    for (std::size_t start = 0;;) {
+        const std::size_t comma = line.find(',', start);
+        if (n == f.size()) return bad("too many fields");
+        f[n++] = trim(line.substr(start, comma == std::string_view::npos ? comma : comma - start));
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    if (n < 3) return bad("expected symbol,tick_size,lot_size");
+
+    Instrument& ins = out.instrument;
+    if (f[0].empty() || !Symbol::tryParse(f[0], ins.symbol)) return bad("invalid symbol (must be 1-16 characters)");
+    const auto tick = parsePrice(f[1]);
+    if (!tick || *tick <= 0) return bad("invalid tick size");
+    ins.rules.tick_size = *tick;
+    if (!parseUnsigned(f[2], ins.rules.lot_size) || ins.rules.lot_size == 0) return bad("invalid lot size");
+
+    for (std::size_t i = 3; i < n; ++i) {
+        const std::size_t eq = f[i].find('=');
+        if (eq == std::string_view::npos) return bad("expected attr=value");
+        const std::string_view key = trim(f[i].substr(0, eq));
+        const std::string_view val = trim(f[i].substr(eq + 1));
+        if (iequals(key, "MIN_QTY")) {
+            if (!parseUnsigned(val, ins.rules.min_qty)) return bad("invalid min_qty");
+        } else if (iequals(key, "MAX_QTY")) {
+            if (!parseUnsigned(val, ins.rules.max_qty)) return bad("invalid max_qty");
+        } else if (iequals(key, "BAND_BPS")) {
+            if (!parseUnsigned(val, ins.rules.band_bps) || ins.rules.band_bps > InstrumentRules::kMaxBandBps)
+                return bad("invalid band_bps");
+        } else if (iequals(key, "HALT_BPS")) {
+            if (!parseUnsigned(val, ins.rules.halt_bps) || ins.rules.halt_bps > InstrumentRules::kMaxBandBps)
+                return bad("invalid halt_bps");
+        } else if (iequals(key, "REFERENCE")) {
+            const auto ref = parsePrice(val);
+            if (!ref) return bad("invalid reference price");
+            ins.rules.reference_price = *ref;
+        } else {
+            return bad("unknown instrument attribute");
+        }
+    }
+    if (!ins.rules.valid()) return bad("inconsistent rules (min/max must be lot multiples, min <= max)");
+    if (ins.rules.reference_price % ins.rules.tick_size != 0) return bad("reference price is not on the tick grid");
+    out.kind = Kind::EVENT;
+    return out;
+}
+
+MessageParser::ParsedInstruments MessageParser::parseInstrumentsFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open instruments file: " + path);
+    ParsedInstruments out;
+    std::string       line;
+    std::size_t       line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        const InstrumentLine r = parseInstrumentLine(line);
+        if (r.kind == Kind::INVALID) {
+            out.errors.push_back(ParseError{line_no, std::string(r.error), std::string(trim(line))});
+        } else if (r.kind == Kind::EVENT) {
+            bool dup = false;
+            for (const Instrument& i : out.instruments) dup = dup || i.symbol == r.instrument.symbol;
+            if (dup) out.errors.push_back(ParseError{line_no, "duplicate symbol", std::string(trim(line))});
+            else     out.instruments.push_back(r.instrument);
+        }
+    }
+    return out;
 }
 
 std::optional<OrderEvent> MessageParser::parseCSVLine(std::string_view line) {

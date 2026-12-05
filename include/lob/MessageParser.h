@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lob/Instrument.h"
 #include "lob/OrderEvent.h"
 #include "lob/Types.h"
 
@@ -15,15 +16,23 @@ namespace lob {
 //
 // Input, one event per line ('#' comments and blank lines are skipped):
 //
-//   timestamp,symbol,LIMIT,id,side,price,qty[,tif]
-//   timestamp,symbol,MARKET,id,side,price,qty[,tif]          price ignored
+//   timestamp,symbol,LIMIT,id,side,price,qty[,tif][,attr=value...]
+//   timestamp,symbol,MARKET,id,side,price,qty[,tif][,attr=value...]   price ignored
 //   timestamp,symbol,CANCEL,id,side,price,qty                side/price/qty ignored
 //   timestamp,symbol,REPLACE,id,side,price,qty,new_id,new_price,new_qty
-//   timestamp,symbol,STOP_MARKET,id,side,stop_price,qty[,0]
-//   timestamp,symbol,STOP_LIMIT,id,side,stop_price,qty,limit_price
+//   timestamp,symbol,STOP_MARKET,id,side,stop_price,qty[,0][,attr=value...]
+//   timestamp,symbol,STOP_LIMIT,id,side,stop_price,qty,limit_price[,attr=value...]
+//   timestamp,symbol,EXPIRE                                   expire due GTD orders
+//   timestamp,symbol,HALT | RESUME                            trading halt / resume
 //
-//   side   BUY | SELL                      (case-insensitive)
-//   tif    GTC | IOC | FOK | POST_ONLY     (case-insensitive, default GTC)
+//   attributes (optional, any order, after the positional fields):
+//     display=N   iceberg: show at most N of qty (LIMIT that can rest)
+//     owner=N     participant id for self-trade prevention (0 = none)
+//     stp=MODE    NONE | CANCEL_RESTING | CANCEL_AGGRESSOR | CANCEL_BOTH
+//     expire=T    GTD expiry, same clock as timestamp (needs tif GTD)
+//
+//   side   BUY | SELL                          (case-insensitive)
+//   tif    GTC | IOC | FOK | POST_ONLY | GTD   (case-insensitive, default GTC)
 //   price  decimal with at most 2 decimals: "150", "150.2", "150.25"
 //          → 15000, 15020, 15025 ticks.  Finer precision ("150.255") and
 //          negative values are rejected rather than silently rounded.
@@ -58,6 +67,29 @@ public:
 
     // Throws std::runtime_error if the file cannot be read.
     static ParsedFile parseCSVFile(const std::string& path);
+
+    // ── Instruments file ──────────────────────────────────────────────────────
+    //
+    //   symbol,tick_size,lot_size[,attr=value...]       e.g.  ES,0.25,1,max_qty=500
+    //
+    //   tick_size  decimal price ("0.05" = 5 ticks); lot_size an integer
+    //   attributes min_qty=N  max_qty=N  band_bps=N  halt_bps=N  reference=PRICE
+    struct Instrument {
+        Symbol          symbol;
+        InstrumentRules rules;
+    };
+    struct InstrumentLine {
+        LineResult::Kind kind{LineResult::Kind::SKIP};
+        Instrument       instrument;
+        std::string_view error;
+    };
+    struct ParsedInstruments {
+        std::vector<Instrument> instruments;
+        std::vector<ParseError> errors;   // includes duplicate symbols
+    };
+    static InstrumentLine parseInstrumentLine(std::string_view line);
+    // Throws std::runtime_error if the file cannot be read.
+    static ParsedInstruments parseInstrumentsFile(const std::string& path);
 
     // Strict decimal price → ticks; nullopt if malformed or out of range.
     static std::optional<Price> parsePrice(std::string_view s);

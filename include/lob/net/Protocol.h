@@ -1,0 +1,352 @@
+#pragma once
+// ─── LOB binary protocol ──────────────────────────────────────────────────────
+//
+// Order entry runs over TCP; market data over UDP (unicast or multicast).
+// Every message is a 4-byte header followed by fixed-size little-endian
+// fields with no padding:
+//
+//   u16 length (whole message, header included) | u8 type | u8 reserved (0)
+//
+// Order entry, client → gateway            gateway → client
+//   'L' Logon        (optional, first)       'l' LogonAck
+//   'N' NewOrder                             'A' Accepted   'J' Rejected
+//   'X' Cancel                               'E' Executed   'C' Cancelled
+//   'R' Replace                              'U' Replaced   'K' CancelRejected
+//
+// Per order the gateway sends Accepted (or Rejected), then one Executed per
+// fill, then Cancelled if the remainder did not rest (IOC/FOK/market, or
+// self-trade prevention killed it).  A resting order later gets Executed
+// messages as it is hit, and Cancelled when the client cancels it, when
+// self-trade prevention removes it, or when its session disconnects
+// (cancel-on-disconnect).  Clients name orders with their own cl_ord_id,
+// unique among the session's live orders.
+//
+// Market data: each datagram is a 16-byte packet header
+//   u64 sequence number of the first message | u16 message count | 6 reserved
+// followed by MdTrade / MdTob / MdStatus messages.  Sequence numbers are contiguous
+// across packets, so receivers detect loss.
+//
+// Each message type lists its fields once (fields()); encode and decode are
+// generated from that list, so they cannot drift apart.
+
+#include "lob/Types.h"
+#include "lob/detail/Endian.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+namespace lob::net {
+
+inline constexpr std::size_t kHeaderSize       = 4;
+inline constexpr std::size_t kMdPacketHeader   = 16;
+inline constexpr std::size_t kMaxMessageSize   = 64;
+inline constexpr std::size_t kMaxDatagramSize  = 1400;   // stays under a 1500-byte Ethernet MTU
+
+enum class MsgType : std::uint8_t {
+    LOGON           = 'L',
+    NEW_ORDER       = 'N',
+    CANCEL          = 'X',
+    REPLACE         = 'R',
+    LOGON_ACK       = 'l',
+    ACCEPTED        = 'A',
+    REJECTED        = 'J',
+    EXECUTED        = 'E',
+    CANCELLED       = 'C',
+    REPLACED        = 'U',
+    CANCEL_REJECTED = 'K',
+    MD_TRADE        = 't',
+    MD_TOB          = 'q',
+    MD_STATUS       = 's',
+};
+
+enum class OrdType : std::uint8_t { LIMIT = 0, MARKET = 1 };
+enum class Liquidity : std::uint8_t { ADDED = 'A', REMOVED = 'R' };
+enum class CancelReason : std::uint8_t {
+    USER       = 'U',   // client request
+    NOT_RESTED = 'I',   // IOC/FOK/market remainder, or aggressor killed by STP
+    SELF_TRADE = 'S',   // resting order removed by self-trade prevention
+    DISCONNECT = 'D',   // cancel-on-disconnect (also gateway restart)
+    EXPIRED    = 'E',   // GTD expiry reached
+};
+
+// ── Client → gateway ──────────────────────────────────────────────────────────
+
+struct Logon {
+    static constexpr MsgType     kType = MsgType::LOGON;
+    static constexpr std::size_t kSize = kHeaderSize + 4;
+    OwnerId owner{0};   // participant id for self-trade prevention (0 = use the session id)
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.owner); }
+};
+
+struct NewOrder {
+    static constexpr MsgType     kType = MsgType::NEW_ORDER;
+    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 4 + 32;
+    std::uint64_t cl_ord_id{0};
+    Symbol        symbol;
+    Side          side{Side::BUY};
+    OrdType       ord_type{OrdType::LIMIT};
+    TimeInForce   tif{TimeInForce::GTC};
+    StpMode       stp{StpMode::NONE};
+    Price         price{0};
+    Qty           qty{0};
+    Qty           display_qty{0};
+    Timestamp     expire_time{0};   // GTD: ns since the Unix epoch (gateway clock)
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.cl_ord_id); f(s.symbol); f(s.side); f(s.ord_type); f(s.tif); f(s.stp);
+        f(s.price); f(s.qty); f(s.display_qty); f(s.expire_time);
+    }
+};
+
+struct Cancel {
+    static constexpr MsgType     kType = MsgType::CANCEL;
+    static constexpr std::size_t kSize = kHeaderSize + 8;
+    std::uint64_t cl_ord_id{0};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.cl_ord_id); }
+};
+
+struct Replace {
+    static constexpr MsgType     kType = MsgType::REPLACE;
+    static constexpr std::size_t kSize = kHeaderSize + 32;
+    std::uint64_t orig_cl_ord_id{0};
+    std::uint64_t new_cl_ord_id{0};
+    Price         price{0};
+    Qty           qty{0};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.orig_cl_ord_id); f(s.new_cl_ord_id); f(s.price); f(s.qty);
+    }
+};
+
+// ── Gateway → client ──────────────────────────────────────────────────────────
+
+struct LogonAck {
+    static constexpr MsgType     kType = MsgType::LOGON_ACK;
+    static constexpr std::size_t kSize = kHeaderSize + 8;
+    std::uint32_t session_id{0};
+    OwnerId       owner{0};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.session_id); f(s.owner); }
+};
+
+struct Accepted {
+    static constexpr MsgType     kType = MsgType::ACCEPTED;
+    static constexpr std::size_t kSize = kHeaderSize + 32;
+    std::uint64_t cl_ord_id{0};
+    OrderId       order_id{0};    // exchange-assigned
+    Qty           qty{0};
+    Timestamp     timestamp{0};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.cl_ord_id); f(s.order_id); f(s.qty); f(s.timestamp);
+    }
+};
+
+struct Rejected {
+    static constexpr MsgType     kType = MsgType::REJECTED;
+    static constexpr std::size_t kSize = kHeaderSize + 9;
+    std::uint64_t cl_ord_id{0};
+    RejectReason  reason{RejectReason::NONE};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.cl_ord_id); f(s.reason); }
+};
+
+struct Executed {
+    static constexpr MsgType     kType = MsgType::EXECUTED;
+    static constexpr std::size_t kSize = kHeaderSize + 41;
+    std::uint64_t cl_ord_id{0};
+    std::uint64_t match_id{0};
+    Price         price{0};
+    Qty           qty{0};
+    Qty           leaves_qty{0};
+    Liquidity     liquidity{Liquidity::ADDED};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.cl_ord_id); f(s.match_id); f(s.price); f(s.qty); f(s.leaves_qty); f(s.liquidity);
+    }
+};
+
+struct Cancelled {
+    static constexpr MsgType     kType = MsgType::CANCELLED;
+    static constexpr std::size_t kSize = kHeaderSize + 17;
+    std::uint64_t cl_ord_id{0};
+    Qty           qty{0};   // quantity removed
+    CancelReason  reason{CancelReason::USER};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.cl_ord_id); f(s.qty); f(s.reason); }
+};
+
+struct Replaced {
+    static constexpr MsgType     kType = MsgType::REPLACED;
+    static constexpr std::size_t kSize = kHeaderSize + 32;
+    std::uint64_t orig_cl_ord_id{0};
+    std::uint64_t new_cl_ord_id{0};
+    OrderId       order_id{0};
+    Qty           qty{0};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.orig_cl_ord_id); f(s.new_cl_ord_id); f(s.order_id); f(s.qty);
+    }
+};
+
+struct CancelRejected {
+    static constexpr MsgType     kType = MsgType::CANCEL_REJECTED;
+    static constexpr std::size_t kSize = kHeaderSize + 9;
+    std::uint64_t cl_ord_id{0};
+    RejectReason  reason{RejectReason::UNKNOWN_ORDER};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.cl_ord_id); f(s.reason); }
+};
+
+// ── Market data ───────────────────────────────────────────────────────────────
+
+struct MdTrade {
+    static constexpr MsgType     kType = MsgType::MD_TRADE;
+    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 25;
+    Timestamp     timestamp{0};
+    Symbol        symbol;
+    Price         price{0};
+    Qty           qty{0};
+    Side          aggressor{Side::BUY};
+    std::uint64_t match_id{0};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.timestamp); f(s.symbol); f(s.price); f(s.qty); f(s.aggressor); f(s.match_id);
+    }
+};
+
+struct MdTob {
+    static constexpr MsgType     kType = MsgType::MD_TOB;
+    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 32;
+    Timestamp timestamp{0};
+    Symbol    symbol;
+    Price     bid_price{0};
+    Qty       bid_qty{0};
+    Price     ask_price{0};
+    Qty       ask_qty{0};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.timestamp); f(s.symbol); f(s.bid_price); f(s.bid_qty); f(s.ask_price); f(s.ask_qty);
+    }
+};
+
+struct MdStatus {
+    static constexpr MsgType     kType = MsgType::MD_STATUS;
+    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 2;
+    Timestamp     timestamp{0};
+    Symbol        symbol;
+    TradingStatus status{TradingStatus::TRADING};
+    HaltReason    reason{HaltReason::NONE};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.timestamp); f(s.symbol); f(s.status); f(s.reason);
+    }
+};
+
+// ── Codec ─────────────────────────────────────────────────────────────────────
+
+namespace detail {
+
+constexpr bool valid(Side v) noexcept { return static_cast<unsigned>(v) <= 1; }
+constexpr bool valid(TimeInForce v) noexcept { return v <= kLastTimeInForce; }
+constexpr bool valid(StpMode v) noexcept { return static_cast<unsigned>(v) <= 3; }
+constexpr bool valid(OrdType v) noexcept { return static_cast<unsigned>(v) <= 1; }
+constexpr bool valid(RejectReason v) noexcept { return static_cast<std::size_t>(v) < kRejectReasonCount; }
+constexpr bool valid(Liquidity v) noexcept { return v == Liquidity::ADDED || v == Liquidity::REMOVED; }
+constexpr bool valid(TradingStatus v) noexcept { return v <= TradingStatus::HALTED; }
+constexpr bool valid(HaltReason v) noexcept { return v <= HaltReason::CIRCUIT_BREAKER; }
+constexpr bool valid(CancelReason v) noexcept {
+    return v == CancelReason::USER || v == CancelReason::NOT_RESTED ||
+           v == CancelReason::SELF_TRADE || v == CancelReason::DISCONNECT ||
+           v == CancelReason::EXPIRED;
+}
+
+struct Writer {
+    unsigned char* p;
+    template <class T>
+    void operator()(const T& v) noexcept {
+        if constexpr (std::is_same_v<T, Symbol>) {
+            std::memset(p, 0, Symbol::kMaxLength);
+            const auto s = v.view();
+            if (!s.empty()) std::memcpy(p, s.data(), s.size());
+            p += Symbol::kMaxLength;
+        } else if constexpr (std::is_enum_v<T>) {
+            *p++ = static_cast<unsigned char>(v);
+        } else {
+            lob::detail::storeLE(p, v);
+            p += sizeof(T);
+        }
+    }
+};
+
+struct Reader {
+    const unsigned char* p;
+    bool                 ok{true};
+    template <class T>
+    void operator()(T& v) noexcept {
+        if constexpr (std::is_same_v<T, Symbol>) {
+            std::size_t n = 0;
+            while (n < Symbol::kMaxLength && p[n] != 0) ++n;
+            for (std::size_t i = n; i < Symbol::kMaxLength; ++i) ok = ok && p[i] == 0;
+            ok = ok && Symbol::tryParse(std::string_view(reinterpret_cast<const char*>(p), n), v);
+            p += Symbol::kMaxLength;
+        } else if constexpr (std::is_enum_v<T>) {
+            v  = static_cast<T>(*p++);
+            ok = ok && valid(v);
+        } else {
+            v = lob::detail::loadLE<T>(p);
+            p += sizeof(T);
+        }
+    }
+};
+
+}  // namespace detail
+
+// Writes `m` (header included) to `out`, which must hold M::kSize bytes.
+template <class M>
+std::size_t encode(const M& m, unsigned char* out) noexcept {
+    lob::detail::storeLE(out, static_cast<std::uint16_t>(M::kSize));
+    out[2] = static_cast<unsigned char>(M::kType);
+    out[3] = 0;
+    detail::Writer w{out + kHeaderSize};
+    M::fields(m, w);
+    return static_cast<std::size_t>(w.p - out);
+}
+
+// Decodes a complete message whose header says it is an M.  False if the
+// length or type do not match or any field is invalid.
+template <class M>
+[[nodiscard]] bool decode(const unsigned char* in, std::size_t size, M& out) noexcept {
+    if (size != M::kSize || lob::detail::loadLE<std::uint16_t>(in) != M::kSize ||
+        in[2] != static_cast<unsigned char>(M::kType))
+        return false;
+    detail::Reader r{in + kHeaderSize};
+    M::fields(out, r);
+    return r.ok && static_cast<std::size_t>(r.p - in) == M::kSize;
+}
+
+// Expected size of a message type, or 0 if the type is unknown.
+constexpr std::size_t messageSize(MsgType t) noexcept {
+    switch (t) {
+        case MsgType::LOGON:           return Logon::kSize;
+        case MsgType::NEW_ORDER:       return NewOrder::kSize;
+        case MsgType::CANCEL:          return Cancel::kSize;
+        case MsgType::REPLACE:         return Replace::kSize;
+        case MsgType::LOGON_ACK:       return LogonAck::kSize;
+        case MsgType::ACCEPTED:        return Accepted::kSize;
+        case MsgType::REJECTED:        return Rejected::kSize;
+        case MsgType::EXECUTED:        return Executed::kSize;
+        case MsgType::CANCELLED:       return Cancelled::kSize;
+        case MsgType::REPLACED:        return Replaced::kSize;
+        case MsgType::CANCEL_REJECTED: return CancelRejected::kSize;
+        case MsgType::MD_TRADE:        return MdTrade::kSize;
+        case MsgType::MD_TOB:          return MdTob::kSize;
+        case MsgType::MD_STATUS:       return MdStatus::kSize;
+    }
+    return 0;
+}
+
+enum class Frame { INCOMPLETE, OK, BAD };
+
+// Inspects the front of a byte stream.  OK: a whole, well-formed-length
+// message of `type` and `size` is available.  BAD: the stream is corrupt
+// (unknown type or a length that does not match it) and must be dropped.
+inline Frame peekFrame(const unsigned char* p, std::size_t avail, MsgType& type, std::size_t& size) noexcept {
+    if (avail < kHeaderSize) return Frame::INCOMPLETE;
+    size = lob::detail::loadLE<std::uint16_t>(p);
+    type = static_cast<MsgType>(p[2]);
+    if (messageSize(type) == 0 || messageSize(type) != size || p[3] != 0) return Frame::BAD;
+    return avail >= size ? Frame::OK : Frame::INCOMPLETE;
+}
+
+}  // namespace lob::net
