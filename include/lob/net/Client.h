@@ -46,7 +46,7 @@ private:
     std::vector<unsigned char> in_;
 };
 
-using MdMessage = std::variant<MdTrade, MdTob>;
+using MdMessage = std::variant<MdTrade, MdTob, MdStatus>;
 
 // UDP market data subscriber with gap detection.
 class MarketDataReceiver {

@@ -46,10 +46,11 @@ bool parseSide(std::string_view s, Side& out) noexcept {
 }
 
 bool parseType(std::string_view s, OrderType& out) noexcept {
-    constexpr std::array<OrderType, 7> all = {OrderType::LIMIT,  OrderType::MARKET,
+    constexpr std::array<OrderType, 9> all = {OrderType::LIMIT,  OrderType::MARKET,
                                               OrderType::CANCEL, OrderType::REPLACE,
                                               OrderType::STOP_MARKET, OrderType::STOP_LIMIT,
-                                              OrderType::EXPIRE};
+                                              OrderType::EXPIRE, OrderType::HALT,
+                                              OrderType::RESUME};
     for (const OrderType t : all) {
         if (iequals(s, toString(t))) {
             out = t;
@@ -233,6 +234,8 @@ MessageParser::LineResult MessageParser::parseLine(std::string_view line) {
             if (!price_at(7, ev.limit_price)) return invalid("invalid limit price");
             break;
         case OrderType::EXPIRE:
+        case OrderType::HALT:
+        case OrderType::RESUME:
             break;   // handled above
     }
 
@@ -299,6 +302,9 @@ MessageParser::InstrumentLine MessageParser::parseInstrumentLine(std::string_vie
         } else if (iequals(key, "BAND_BPS")) {
             if (!parseUnsigned(val, ins.rules.band_bps) || ins.rules.band_bps > InstrumentRules::kMaxBandBps)
                 return bad("invalid band_bps");
+        } else if (iequals(key, "HALT_BPS")) {
+            if (!parseUnsigned(val, ins.rules.halt_bps) || ins.rules.halt_bps > InstrumentRules::kMaxBandBps)
+                return bad("invalid halt_bps");
         } else if (iequals(key, "REFERENCE")) {
             const auto ref = parsePrice(val);
             if (!ref) return bad("invalid reference price");

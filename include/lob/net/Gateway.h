@@ -32,6 +32,7 @@ struct GatewayStats {
     std::uint64_t protocol_errors{0};
     std::uint64_t trades{0};
     std::uint64_t expired{0};            // GTD orders expired
+    std::uint64_t status_changes{0};     // halts and resumes published
     std::uint64_t md_packets{0};
     std::uint64_t md_messages{0};
     std::uint64_t recovered_events{0};   // journal records replayed at start-up

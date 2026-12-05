@@ -121,6 +121,10 @@ bool MarketDataReceiver::receive(std::vector<MdMessage>& out, int timeout_ms) {
             MdTob q;
             if (!decode(buf + off, msg, q)) throw std::runtime_error("market data: bad TOB");
             out.emplace_back(q);
+        } else if (type == MsgType::MD_STATUS) {
+            MdStatus st;
+            if (!decode(buf + off, msg, st)) throw std::runtime_error("market data: bad status");
+            out.emplace_back(st);
         } else {
             throw std::runtime_error("market data: unexpected message type");
         }

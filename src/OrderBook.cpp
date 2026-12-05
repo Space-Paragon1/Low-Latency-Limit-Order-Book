@@ -40,11 +40,13 @@ OrderBook::OrderBook(Symbol symbol, std::size_t expected_orders, InstrumentRules
     elected_.reserve(64);
     expiry_heap_.reserve(64);
     if (!rules_.valid()) throw std::invalid_argument("OrderBook: invalid instrument rules");
+    session_reference_ = rules_.reference_price;
 }
 
 void OrderBook::setRules(const InstrumentRules& rules) {
     if (!rules.valid()) throw std::invalid_argument("OrderBook::setRules: invalid instrument rules");
     rules_ = rules;
+    if (session_reference_ == 0) session_reference_ = rules_.reference_price;
 }
 
 // ─── Per-operation bookkeeping ────────────────────────────────────────────────
@@ -69,6 +71,7 @@ void OrderBook::beginOp() noexcept {
     cancels_.clear();
     expired_.clear();
     round_traded_ = false;
+    op_traded_    = false;
 }
 
 MatchResult OrderBook::finish(MatchResult r, const Top& before) noexcept {
@@ -76,7 +79,20 @@ MatchResult OrderBook::finish(MatchResult r, const Top& before) noexcept {
     r.stp_cancels = CancelSpan(cancels_.data(), cancels_.size());
     r.expired     = CancelSpan(expired_.data(), expired_.size());
     r.tob_changed = !(top() == before);
+    if (op_traded_ && status_ == TradingStatus::TRADING) checkBreaker(r);
     return r;
+}
+
+// Halts the book if this operation printed beyond the circuit-breaker range.
+// The operation itself (including its stop cascade) has already completed.
+void OrderBook::checkBreaker(MatchResult& r) noexcept {
+    if (rules_.halt_bps == 0 || session_reference_ == 0) return;
+    const Price w = rules_.haltWidth(session_reference_);
+    if (op_high_ > session_reference_ + w || op_low_ < session_reference_ - w) {
+        status_         = TradingStatus::HALTED;
+        halt_reason_    = HaltReason::CIRCUIT_BREAKER;
+        r.status_changed = true;
+    }
 }
 
 MatchResult OrderBook::reject(RejectReason why, const Top& before) noexcept {
@@ -178,6 +194,15 @@ bool OrderBook::canFill(const Aggressor& a) const noexcept {
 
 void OrderBook::recordTrade(Price px) noexcept {
     last_trade_price_ = px;
+    if (session_reference_ == 0) session_reference_ = px;   // first trade of the session
+    if (!op_traded_) {
+        op_high_   = px;
+        op_low_    = px;
+        op_traded_ = true;
+    } else {
+        op_high_ = std::max(op_high_, px);
+        op_low_  = std::min(op_low_, px);
+    }
     if (!round_traded_) {
         round_high_   = px;
         round_low_    = px;
@@ -475,6 +500,8 @@ MatchResult OrderBook::apply(const OrderEvent& ev) {
         case OrderType::STOP_MARKET:
         case OrderType::STOP_LIMIT:  return addStop(ev);
         case OrderType::EXPIRE:      return expire(ev.timestamp);
+        case OrderType::HALT:        return halt(ev.timestamp);
+        case OrderType::RESUME:      return resume(ev.timestamp);
     }
     beginOp();   // unreachable for valid enum values
     return reject(RejectReason::NONE, top());
@@ -484,6 +511,7 @@ MatchResult OrderBook::addLimit(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
     expireDue(ev.timestamp);
+    if (halted()) return reject(RejectReason::MARKET_HALTED, before);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (const RejectReason why = rules_.checkPrice(ev.price); why != RejectReason::NONE)
@@ -507,6 +535,7 @@ MatchResult OrderBook::addMarket(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
     expireDue(ev.timestamp);
+    if (halted()) return reject(RejectReason::MARKET_HALTED, before);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (ev.tif == TimeInForce::POST_ONLY || ev.tif == TimeInForce::GTD)
@@ -527,6 +556,7 @@ MatchResult OrderBook::addStop(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
     expireDue(ev.timestamp);
+    if (halted()) return reject(RejectReason::MARKET_HALTED, before);
     if (const RejectReason why = checkNewOrder(ev.order_id, ev.qty); why != RejectReason::NONE)
         return reject(why, before);
     if (const RejectReason why = rules_.checkPrice(ev.price); why != RejectReason::NONE)
@@ -592,6 +622,33 @@ MatchResult OrderBook::expire(Timestamp now) {
     return finish(MatchResult{}, before);
 }
 
+MatchResult OrderBook::halt(Timestamp now) {
+    const Top before = top();
+    beginOp();
+    expireDue(now);
+    MatchResult r;
+    if (!halted()) {
+        status_          = TradingStatus::HALTED;
+        halt_reason_     = HaltReason::ADMIN;
+        r.status_changed = true;
+    }
+    return finish(r, before);
+}
+
+MatchResult OrderBook::resume(Timestamp now) {
+    const Top before = top();
+    beginOp();
+    expireDue(now);
+    MatchResult r;
+    if (halted()) {
+        status_      = TradingStatus::TRADING;
+        halt_reason_ = HaltReason::NONE;
+        if (last_trade_price_ != 0) session_reference_ = last_trade_price_;
+        r.status_changed = true;
+    }
+    return finish(r, before);
+}
+
 // Cancel/replace of a resting limit order.  Side, time-in-force, expiry, owner, STP
 // mode and iceberg peak are taken from the original order.  A replace that
 // keeps the price and does not increase the open quantity (shown + reserve) is
@@ -604,6 +661,7 @@ MatchResult OrderBook::replace(const OrderEvent& ev) {
     const Top before = top();
     beginOp();
     expireDue(ev.timestamp);
+    if (halted()) return reject(RejectReason::MARKET_HALTED, before);
     OrderNode* n = orders_.find(ev.order_id);
     if (n == nullptr || n->type != OrderType::LIMIT) return reject(RejectReason::UNKNOWN_ORDER, before);
     if (const RejectReason why = rules_.checkQty(ev.new_qty); why != RejectReason::NONE)
@@ -711,8 +769,11 @@ std::optional<OrderInfo> OrderBook::findOrder(OrderId id) const {
 
 BookState OrderBook::exportState() const {
     BookState st;
-    st.symbol           = symbol_;
-    st.last_trade_price = last_trade_price_;
+    st.symbol            = symbol_;
+    st.last_trade_price  = last_trade_price_;
+    st.session_reference = session_reference_;
+    st.status            = status_;
+    st.halt_reason       = halt_reason_;
     st.orders.reserve(orders_.size());
     auto collect = [&](const auto& ladder) {
         for (std::size_t i = 0; i < ladder.size(); ++i)
@@ -731,9 +792,14 @@ OrderBook OrderBook::fromState(const BookState& st, std::size_t expected_orders,
     auto fail = [](const OrderInfo& o, const char* why) {
         throw std::invalid_argument("OrderBook::fromState: order " + std::to_string(o.id) + ": " + why);
     };
-    if (st.last_trade_price < 0)
-        throw std::invalid_argument("OrderBook::fromState: negative last trade price");
-    b.last_trade_price_ = st.last_trade_price;
+    if (st.last_trade_price < 0 || st.session_reference < 0)
+        throw std::invalid_argument("OrderBook::fromState: negative price");
+    if ((st.status == TradingStatus::TRADING) != (st.halt_reason == HaltReason::NONE))
+        throw std::invalid_argument("OrderBook::fromState: inconsistent trading status");
+    b.last_trade_price_  = st.last_trade_price;
+    b.session_reference_ = st.session_reference;
+    b.status_            = st.status;
+    b.halt_reason_       = st.halt_reason;
 
     for (const OrderInfo& o : st.orders) {
         const bool stop = isStop(o.type);

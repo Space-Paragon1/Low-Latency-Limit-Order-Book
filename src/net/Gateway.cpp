@@ -188,6 +188,13 @@ struct Gateway::Impl {
                                u.best_ask_price, u.best_ask_qty});
             }
         }
+        if (r.status_changed) {
+            if (const OrderBook* book = engine.getBook(ev.symbol)) {
+                const StatusUpdate u = book->makeStatus(ev.timestamp);
+                mdAppend(MdStatus{u.timestamp, u.symbol, u.status, u.reason});
+                ++stats.status_changes;
+            }
+        }
     }
 
     // ── Session output ──────────────────────────────────────────────────────

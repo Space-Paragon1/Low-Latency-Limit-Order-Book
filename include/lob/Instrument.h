@@ -20,6 +20,11 @@ namespace lob {
 // released stop-market orders are protected: they execute only up to the
 // band edge and the rest is cancelled.  Stop-limit orders carry their own
 // protection (the limit) and are not banded.
+//
+// Circuit breaker: with halt_bps > 0, a trade printing more than halt_bps
+// away from the session reference price halts the book (after the event that
+// caused it completes).  The session reference is reference_price, or the
+// first trade if that is 0, and is reset to the last trade on RESUME.
 struct InstrumentRules {
     static constexpr std::uint32_t kMaxBandBps = 100'000;   // 1000%
 
@@ -29,11 +34,12 @@ struct InstrumentRules {
     Qty           max_qty{0};          // largest order quantity;  0 = no maximum
     std::uint32_t band_bps{0};         // price band half-width in basis points; 0 = off
     Price         reference_price{0};  // band reference before the first trade; 0 = none
+    std::uint32_t halt_bps{0};         // circuit breaker distance in basis points; 0 = off
 
     friend bool operator==(const InstrumentRules& a, const InstrumentRules& b) noexcept {
         return a.tick_size == b.tick_size && a.lot_size == b.lot_size && a.min_qty == b.min_qty &&
                a.max_qty == b.max_qty && a.band_bps == b.band_bps &&
-               a.reference_price == b.reference_price;
+               a.reference_price == b.reference_price && a.halt_bps == b.halt_bps;
     }
     friend bool operator!=(const InstrumentRules& a, const InstrumentRules& b) noexcept { return !(a == b); }
 
@@ -41,7 +47,7 @@ struct InstrumentRules {
     [[nodiscard]] bool valid() const noexcept {
         if (tick_size <= 0 || lot_size == 0) return false;
         if (min_qty % lot_size != 0 || max_qty % lot_size != 0) return false;
-        if (band_bps > kMaxBandBps || reference_price < 0) return false;
+        if (band_bps > kMaxBandBps || halt_bps > kMaxBandBps || reference_price < 0) return false;
         return max_qty == 0 || min_qty <= max_qty;
     }
 
@@ -58,11 +64,13 @@ struct InstrumentRules {
         return RejectReason::NONE;
     }
 
-    // Band half-width around `ref` (> 0), computed without overflow.
-    [[nodiscard]] Price bandWidth(Price ref) const noexcept {
-        const auto bps = static_cast<Price>(band_bps);
-        return ref / 10'000 * bps + ref % 10'000 * bps / 10'000;
+    // floor(ref * bps / 10000) for ref > 0, without overflow.
+    [[nodiscard]] static constexpr Price bpsOf(Price ref, std::uint32_t bps) noexcept {
+        const auto b = static_cast<Price>(bps);
+        return ref / 10'000 * b + ref % 10'000 * b / 10'000;
     }
+    [[nodiscard]] Price bandWidth(Price ref) const noexcept { return bpsOf(ref, band_bps); }
+    [[nodiscard]] Price haltWidth(Price ref) const noexcept { return bpsOf(ref, halt_bps); }
 };
 
 }  // namespace lob

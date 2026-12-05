@@ -31,7 +31,7 @@ struct ExecReport {
 struct OutboundMsg {
     std::uint64_t seq{0};             // 1-based sequence number of the inbound event
     std::uint64_t ingress_ticks{0};   // clock::ticks() when the event was submitted
-    std::variant<ExecReport, Trade, TOBUpdate> body;
+    std::variant<ExecReport, Trade, TOBUpdate, StatusUpdate> body;
 };
 
 namespace detail {

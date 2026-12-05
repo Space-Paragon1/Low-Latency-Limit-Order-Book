@@ -18,7 +18,8 @@ namespace lob {
 //
 // File layout (little-endian): "LOBSNAP1" | u32 version | u32 book count |
 // u64 last_seq | books... | u32 crc32c(everything before it).  Each book is
-// symbol[16] | i64 last trade price | u64 order count | orders, each a fixed
+// symbol[16] | i64 last trade price | u64 order count |
+// i64 session reference | u8 status | u8 halt reason | 6 reserved | orders, each a fixed
 // 72-byte record in priority order.  Files are written to a temporary name,
 // fsynced and renamed into place, so a crash never leaves a half-written
 // snapshot under the real name.

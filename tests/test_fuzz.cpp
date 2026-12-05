@@ -5,8 +5,8 @@
 // semantics as OrderBook.  Random order flow is driven through both, and after
 // every operation the test compares status, reject reason, filled/leaves qty,
 // every trade, self-trade-prevention cancel and GTD expiry, the top of book,
-// hidden (iceberg) quantity and the tob_changed flag, then runs
-// OrderBook::validate().  Any divergence prints the seed and step to replay.
+// hidden (iceberg) quantity, the tob_changed and status_changed flags and the
+// trading status (halts, circuit breaker), then runs OrderBook::validate().  Any divergence prints the seed and step to replay.
 //
 // Scale with LOB_FUZZ_SEEDS (default 200 seeds x 2500 ops).
 
@@ -32,19 +32,33 @@ public:
         std::vector<Trade>        trades;
         std::vector<EngineCancel> cancels;
         std::vector<EngineCancel> expired;
+        bool                      status_changed{false};
     };
 
-    ReferenceBook(Symbol sym, InstrumentRules rules) : sym_(sym), rules_(rules) {}
+    ReferenceBook(Symbol sym, InstrumentRules rules)
+        : sym_(sym), rules_(rules), sref_(rules.reference_price) {}
+
+    bool halted() const { return halted_; }
 
     Result apply(const OrderEvent& ev) {
         trades_.clear();
         cancels_.clear();
         traded_ = false;
+        op_traded_ = false;
         const std::vector<EngineCancel> expired = expireDue(ev.timestamp);
         Result r  = dispatch(ev);
         r.trades  = trades_;
         r.cancels = cancels_;
         r.expired = expired;
+        if (r.status_changed) return r;   // HALT / RESUME
+        // Circuit breaker: judged once the whole event (and its cascade) is done.
+        if (op_traded_ && !halted_ && rules_.halt_bps != 0 && sref_ != 0) {
+            const Price w = static_cast<Price>(static_cast<long double>(sref_) * rules_.halt_bps / 10000.0L);
+            if (op_hi_ > sref_ + w || op_lo_ < sref_ - w) {
+                halted_          = true;
+                r.status_changed = true;
+            }
+        }
         return r;
     }
 
@@ -209,6 +223,9 @@ private:
 
     void note(Price px) {
         last_ = px;
+        if (sref_ == 0) sref_ = px;
+        if (!op_traded_) { op_hi_ = op_lo_ = px; op_traded_ = true; }
+        else { op_hi_ = std::max(op_hi_, px); op_lo_ = std::min(op_lo_, px); }
         if (!traded_) { hi_ = lo_ = px; traded_ = true; }
         else { hi_ = std::max(hi_, px); lo_ = std::min(lo_, px); }
     }
@@ -311,6 +328,8 @@ private:
     }
 
     Result dispatch(const OrderEvent& ev) {
+        const bool entry = ev.type != OrderType::CANCEL && !isAdmin(ev.type);
+        if (entry && halted_) return rej(RejectReason::MARKET_HALTED);
         switch (ev.type) {
             case OrderType::LIMIT: {
                 if (const auto why = qtyRule(ev.qty); why != RejectReason::NONE) return rej(why);
@@ -403,6 +422,19 @@ private:
             }
             case OrderType::EXPIRE:
                 return Result{};   // expiry already ran in apply()
+            case OrderType::HALT: {
+                Result r;
+                r.status_changed = !halted_;
+                halted_          = true;
+                return r;
+            }
+            case OrderType::RESUME: {
+                Result r;
+                r.status_changed = halted_;
+                if (halted_ && last_ != 0) sref_ = last_;
+                halted_ = false;
+                return r;
+            }
         }
         return rej(RejectReason::NONE);
     }
@@ -417,6 +449,10 @@ private:
     std::uint64_t             refills_{0};
     Price                     last_{0}, hi_{0}, lo_{0};
     bool                      traded_{false};
+    Price                     sref_{0};               // circuit-breaker session reference
+    Price                     op_hi_{0}, op_lo_{0};   // trade range of the current event
+    bool                      op_traded_{false};
+    bool                      halted_{false};
 };
 
 // Random order flow concentrated in a narrow price band so that crossing,
@@ -425,7 +461,10 @@ class FlowGenerator {
 public:
     FlowGenerator(std::uint64_t seed, InstrumentRules rules) : rng_(seed), rules_(rules) {}
 
-    OrderEvent next(Timestamp ts) {
+    // `halted`: whether the book is halted now.  Like an operator, the
+    // generator resumes a halted book after a few events.
+    OrderEvent next(Timestamp ts, bool halted) {
+        if (halted && pct() < 15) return admin(ts, OrderType::RESUME);
         const int   roll = pct();
         const Side  side = coin() ? Side::BUY : Side::SELL;
         const Price px   = price(95, 105);
@@ -453,6 +492,8 @@ public:
             const OrderId new_id = pick < 50 ? old_id : pick < 90 ? newId() : existingId();
             return OrderEvent::replace(ts, s, old_id, new_id, px, qty);
         }
+        if (roll == 96 && coin()) return admin(ts, OrderType::HALT);   // 0.5%
+        if (roll == 97) return admin(ts, OrderType::RESUME);           // usually a no-op
         if (roll >= 98) return OrderEvent::expire(ts, s);
         const Price stop = price(93, 107);
         OrderEvent  e    = coin() ? OrderEvent::stopMarket(ts, s, newId(), side, stop, qty)
@@ -480,6 +521,12 @@ private:
         } else if (pct() == 0) {
             e.expire_time = ts + 10;
         }
+        return e;
+    }
+
+    static OrderEvent admin(Timestamp ts, OrderType type) {
+        OrderEvent e = OrderEvent::expire(ts, th::kSym);
+        e.type       = type;
         return e;
     }
 
@@ -533,7 +580,8 @@ std::string describe(const OrderEvent& ev) {
 InstrumentRules rulesForSeed(std::uint64_t seed) {
     InstrumentRules r;
     switch (seed % 4) {
-        case 1: r.tick_size = 2; r.band_bps = 400; r.reference_price = 100; break;
+        case 0: r.halt_bps = 500; break;   // breaker referenced to the first trade
+        case 1: r.tick_size = 2; r.band_bps = 400; r.reference_price = 100; r.halt_bps = 400; break;
         case 2: r.lot_size = 2; r.max_qty = 16; break;
         case 3: r.tick_size = 5; r.lot_size = 3; r.min_qty = 3; r.band_bps = 700; break;   // band after 1st trade
         default: break;
@@ -554,7 +602,7 @@ TEST(fuzz_order_book_matches_reference_model) {
     constexpr int kOps = 2500;
 
     std::uint64_t total_trades = 0, total_rejects = 0, total_ops = 0, total_stp = 0,
-                  total_refills = 0, total_expired = 0;
+                  total_refills = 0, total_expired = 0, total_halts = 0, total_breaker = 0;
     for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
         const InstrumentRules rules = rulesForSeed(seed);
         OrderBook     book(th::kSym, 64, rules);
@@ -563,7 +611,7 @@ TEST(fuzz_order_book_matches_reference_model) {
 
         for (int step = 0; step < kOps; ++step) {
             const auto       ts       = static_cast<Timestamp>(step + 1);
-            const OrderEvent ev       = gen.next(ts);
+            const OrderEvent ev       = gen.next(ts, ref.halted());
             const TOBUpdate  ref_prev = ref.top(ts);
             const MatchResult got     = book.apply(ev);
             const auto        want    = ref.apply(ev);
@@ -603,6 +651,8 @@ TEST(fuzz_order_book_matches_reference_model) {
                 book.hiddenQty(Side::SELL) != ref.hidden(Side::SELL))
                 fail("hidden (iceberg reserve) quantity differs");
             if (got.tob_changed != !sameTop(ref_prev, ref_now)) fail("tob_changed flag differs");
+            if (got.status_changed != want.status_changed) fail("status_changed flag differs");
+            if (book.halted() != ref.halted()) fail("trading status differs");
             if (book.orderCount() != ref.liveCount()) fail("live order count differs");
             std::string err;
             if (!book.validate(&err)) fail("invariant violated: " + err);
@@ -611,6 +661,8 @@ TEST(fuzz_order_book_matches_reference_model) {
             total_rejects += got.accepted() ? 0 : 1;
             total_stp += want.cancels.size();
             total_expired += want.expired.size();
+            total_halts += (want.status_changed && ref.halted()) ? 1 : 0;
+            total_breaker += (want.status_changed && ref.halted() && ev.type != OrderType::HALT) ? 1 : 0;
             ++total_ops;
         }
         total_refills += ref.refills();
@@ -621,4 +673,6 @@ TEST(fuzz_order_book_matches_reference_model) {
     ASSERT_GT(total_stp, total_ops / 100);
     ASSERT_GT(total_refills, total_ops / 100);
     ASSERT_GT(total_expired, total_ops / 200);
+    ASSERT_GT(total_halts, total_ops / 500);
+    ASSERT_GT(total_breaker, total_ops / 2000);
 }

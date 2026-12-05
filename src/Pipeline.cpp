@@ -86,6 +86,10 @@ void Pipeline::process(const InboundMsg& in) {
         if (const OrderBook* book = engine_.getBook(ev.symbol))
             emit(OutboundMsg{in.seq, in.ingress_ticks, book->makeTOB(ev.timestamp)});
     }
+    if (r.status_changed) {
+        if (const OrderBook* book = engine_.getBook(ev.symbol))
+            emit(OutboundMsg{in.seq, in.ingress_ticks, book->makeStatus(ev.timestamp)});
+    }
     ExecReport rep;
     rep.order_id      = ev.type == OrderType::REPLACE ? ev.new_order_id : ev.order_id;
     rep.filled_qty    = r.filled_qty;

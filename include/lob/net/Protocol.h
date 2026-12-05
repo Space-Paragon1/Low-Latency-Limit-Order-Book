@@ -23,7 +23,7 @@
 //
 // Market data: each datagram is a 16-byte packet header
 //   u64 sequence number of the first message | u16 message count | 6 reserved
-// followed by MdTrade / MdTob messages.  Sequence numbers are contiguous
+// followed by MdTrade / MdTob / MdStatus messages.  Sequence numbers are contiguous
 // across packets, so receivers detect loss.
 //
 // Each message type lists its fields once (fields()); encode and decode are
@@ -58,6 +58,7 @@ enum class MsgType : std::uint8_t {
     CANCEL_REJECTED = 'K',
     MD_TRADE        = 't',
     MD_TOB          = 'q',
+    MD_STATUS       = 's',
 };
 
 enum class OrdType : std::uint8_t { LIMIT = 0, MARKET = 1 };
@@ -220,6 +221,18 @@ struct MdTob {
     }
 };
 
+struct MdStatus {
+    static constexpr MsgType     kType = MsgType::MD_STATUS;
+    static constexpr std::size_t kSize = kHeaderSize + 8 + 16 + 2;
+    Timestamp     timestamp{0};
+    Symbol        symbol;
+    TradingStatus status{TradingStatus::TRADING};
+    HaltReason    reason{HaltReason::NONE};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.timestamp); f(s.symbol); f(s.status); f(s.reason);
+    }
+};
+
 // ── Codec ─────────────────────────────────────────────────────────────────────
 
 namespace detail {
@@ -230,6 +243,8 @@ constexpr bool valid(StpMode v) noexcept { return static_cast<unsigned>(v) <= 3;
 constexpr bool valid(OrdType v) noexcept { return static_cast<unsigned>(v) <= 1; }
 constexpr bool valid(RejectReason v) noexcept { return static_cast<std::size_t>(v) < kRejectReasonCount; }
 constexpr bool valid(Liquidity v) noexcept { return v == Liquidity::ADDED || v == Liquidity::REMOVED; }
+constexpr bool valid(TradingStatus v) noexcept { return v <= TradingStatus::HALTED; }
+constexpr bool valid(HaltReason v) noexcept { return v <= HaltReason::CIRCUIT_BREAKER; }
 constexpr bool valid(CancelReason v) noexcept {
     return v == CancelReason::USER || v == CancelReason::NOT_RESTED ||
            v == CancelReason::SELF_TRADE || v == CancelReason::DISCONNECT ||
@@ -316,6 +331,7 @@ constexpr std::size_t messageSize(MsgType t) noexcept {
         case MsgType::CANCEL_REJECTED: return CancelRejected::kSize;
         case MsgType::MD_TRADE:        return MdTrade::kSize;
         case MsgType::MD_TOB:          return MdTob::kSize;
+        case MsgType::MD_STATUS:       return MdStatus::kSize;
     }
     return 0;
 }

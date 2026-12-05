@@ -16,11 +16,13 @@ namespace lob {
 // ─── Multi-symbol matching engine ─────────────────────────────────────────────
 // Routes each event to its symbol's OrderBook (created on first order) and
 // fires the registered callbacks synchronously, in order, before returning:
-// every trade first, then at most one TOB update if the top of book changed.
+// every trade first, then at most one TOB update if the top of book changed,
+// then a status update if the book halted or resumed.
 class MatchingEngine {
 public:
     using TradeHandler = std::function<void(const Trade&)>;
-    using TOBHandler   = std::function<void(const TOBUpdate&)>;
+    using TOBHandler    = std::function<void(const TOBUpdate&)>;
+    using StatusHandler = std::function<void(const StatusUpdate&)>;
 
     // `expected_orders_per_book` pre-sizes each new book's pools and id map so
     // the hot path never grows them.
@@ -29,6 +31,7 @@ public:
 
     void setTradeHandler(TradeHandler h) { trade_handler_ = std::move(h); }
     void setTOBHandler  (TOBHandler   h) { tob_handler_   = std::move(h); }
+    void setStatusHandler(StatusHandler h) { status_handler_ = std::move(h); }
 
     // ── Reference data ────────────────────────────────────────────────────────
     // Rules for one symbol (applied to its book now or when it is created),
@@ -45,7 +48,8 @@ public:
     }
 
     // Processes one event.  A CANCEL or REPLACE for a symbol with no book is
-    // rejected with UNKNOWN_ORDER; an EXPIRE for one is a no-op.  The returned
+    // rejected with UNKNOWN_ORDER; EXPIRE and RESUME for one are no-ops, and a
+    // HALT creates the book halted (a pre-open halt).  The returned
     // trades view is valid until the next event for the same symbol.
     MatchResult processEvent(const OrderEvent& event);
 
@@ -83,6 +87,7 @@ private:
     OrderBook*   cached_book_{nullptr};     // usually hit the same book
     TradeHandler trade_handler_;
     TOBHandler   tob_handler_;
+    StatusHandler status_handler_;
 };
 
 }  // namespace lob

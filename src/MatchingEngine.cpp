@@ -106,7 +106,8 @@ MatchResult MatchingEngine::processEvent(const OrderEvent& event) {
             r.reject_reason = RejectReason::UNKNOWN_SYMBOL;
             return r;
         }
-        if (event.type == OrderType::EXPIRE) return MatchResult{};   // nothing can expire
+        if (event.type == OrderType::EXPIRE || event.type == OrderType::RESUME)
+            return MatchResult{};   // nothing to expire or resume
         if (event.type == OrderType::CANCEL || event.type == OrderType::REPLACE) {
             MatchResult r;
             r.status        = OrderStatus::REJECTED;
@@ -121,6 +122,7 @@ MatchResult MatchingEngine::processEvent(const OrderEvent& event) {
     if (trade_handler_)
         for (const Trade& t : result.trades) trade_handler_(t);
     if (result.tob_changed && tob_handler_) tob_handler_(book->makeTOB(event.timestamp));
+    if (result.status_changed && status_handler_) status_handler_(book->makeStatus(event.timestamp));
     return result;
 }
 

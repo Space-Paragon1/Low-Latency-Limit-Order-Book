@@ -28,7 +28,7 @@ namespace {
 constexpr char          kMagic[8]   = {'L', 'O', 'B', 'S', 'N', 'A', 'P', '1'};
 constexpr std::uint32_t kVersion    = 1;
 constexpr std::size_t   kHeaderSize = 24;
-constexpr std::size_t   kBookHeader = 32;
+constexpr std::size_t   kBookHeader = 48;
 constexpr std::size_t   kOrderSize  = 72;
 
 template <class T>
@@ -60,6 +60,10 @@ void writeSnapshot(const Snapshot& snap, const std::string& path) {
         b.insert(b.end(), sym, sym + sizeof sym);
         put(b, book.last_trade_price);
         put(b, static_cast<std::uint64_t>(book.orders.size()));
+        put(b, book.session_reference);
+        b.push_back(static_cast<unsigned char>(book.status));
+        b.push_back(static_cast<unsigned char>(book.halt_reason));
+        b.insert(b.end(), 6, static_cast<unsigned char>(0));   // reserved
         for (const OrderInfo& o : book.orders) {
             put(b, o.id);
             b.push_back(static_cast<unsigned char>(o.side));
@@ -122,6 +126,12 @@ Snapshot readSnapshot(const std::string& path) {
             corrupt(path, "bad symbol");
         st.last_trade_price = loadLE<Price>(b.data() + pos + 16);
         const auto n        = loadLE<std::uint64_t>(b.data() + pos + 24);
+        st.session_reference = loadLE<Price>(b.data() + pos + 32);
+        if (b[pos + 40] > static_cast<unsigned char>(TradingStatus::HALTED) ||
+            b[pos + 41] > static_cast<unsigned char>(HaltReason::CIRCUIT_BREAKER))
+            corrupt(path, "bad trading status");
+        st.status      = static_cast<TradingStatus>(b[pos + 40]);
+        st.halt_reason = static_cast<HaltReason>(b[pos + 41]);
         pos += kBookHeader;
         if (n > (body - pos) / kOrderSize) corrupt(path, "truncated order list");
         st.orders.reserve(static_cast<std::size_t>(n));

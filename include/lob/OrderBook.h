@@ -47,10 +47,15 @@ struct OrderInfo {
 struct BookState {
     Symbol                 symbol;
     Price                  last_trade_price{0};
+    Price                  session_reference{0};   // circuit-breaker reference
+    TradingStatus          status{TradingStatus::TRADING};
+    HaltReason             halt_reason{HaltReason::NONE};
     std::vector<OrderInfo> orders;
 
     friend bool operator==(const BookState& a, const BookState& b) {
-        return a.symbol == b.symbol && a.last_trade_price == b.last_trade_price && a.orders == b.orders;
+        return a.symbol == b.symbol && a.last_trade_price == b.last_trade_price &&
+               a.session_reference == b.session_reference && a.status == b.status &&
+               a.halt_reason == b.halt_reason && a.orders == b.orders;
     }
     friend bool operator!=(const BookState& a, const BookState& b) { return !(a == b); }
 };
@@ -97,6 +102,11 @@ struct DepthLevel {
 //
 // Instrument rules (tick size, lot size, min/max quantity, price band and
 // market-order protection) are checked as orders enter; see InstrumentRules.
+//
+// Halts: halt() (a HALT event) or the circuit breaker stops trading; while
+// halted every new order and replace is rejected with MARKET_HALTED, and only
+// cancels and expiries are processed.  resume() (RESUME) restarts continuous
+// trading and resets the circuit-breaker reference to the last trade.
 class OrderBook {
 public:
     // Throws std::invalid_argument if `rules` is not valid().
@@ -116,6 +126,17 @@ public:
     MatchResult cancel   (OrderId id, Timestamp now = 0);   // resting order or pending stop
     MatchResult replace  (const OrderEvent& event);
     MatchResult expire   (Timestamp now);             // remove GTD orders due at `now`
+    MatchResult halt     (Timestamp now);             // HALT
+    MatchResult resume   (Timestamp now);             // RESUME
+
+    [[nodiscard]] TradingStatus status()     const noexcept { return status_; }
+    [[nodiscard]] HaltReason    haltReason() const noexcept { return halt_reason_; }
+    [[nodiscard]] bool          halted()     const noexcept { return status_ == TradingStatus::HALTED; }
+    // Circuit-breaker reference (0 until there is one).
+    [[nodiscard]] Price         sessionReference() const noexcept { return session_reference_; }
+    [[nodiscard]] StatusUpdate  makeStatus(Timestamp ts) const noexcept {
+        return StatusUpdate{ts, symbol_, status_, halt_reason_};
+    }
 
     // ── Top of book ───────────────────────────────────────────────────────────
     [[nodiscard]] bool  hasBid()       const noexcept { return !bids_.empty(); }
@@ -253,6 +274,7 @@ private:
     bool replenish   (detail::OrderNode* n) noexcept;   // next slice; false if no reserve
     void stpCancel   (detail::OrderNode* n);            // unlink + record; leaves level in place
     void recordTrade (Price px) noexcept;
+    void checkBreaker(MatchResult& r) noexcept;
     void runStops    (Timestamp ts);
 
     template <class Ladder>
@@ -283,6 +305,13 @@ private:
 
     std::size_t pending_stops_{0};
     Price       last_trade_price_{0};
+    Price       session_reference_{0};
+    TradingStatus status_{TradingStatus::TRADING};
+    HaltReason    halt_reason_{HaltReason::NONE};
+    // Trade price range of the whole current operation (circuit breaker).
+    Price       op_high_{0};
+    Price       op_low_{0};
+    bool        op_traded_{false};
     // Trade price range of the current stop-election round.
     Price       round_high_{0};
     Price       round_low_{0};

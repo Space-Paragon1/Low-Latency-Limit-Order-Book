@@ -23,6 +23,7 @@ namespace lob {
 //   timestamp,symbol,STOP_MARKET,id,side,stop_price,qty[,0][,attr=value...]
 //   timestamp,symbol,STOP_LIMIT,id,side,stop_price,qty,limit_price[,attr=value...]
 //   timestamp,symbol,EXPIRE                                   expire due GTD orders
+//   timestamp,symbol,HALT | RESUME                            trading halt / resume
 //
 //   attributes (optional, any order, after the positional fields):
 //     display=N   iceberg: show at most N of qty (LIMIT that can rest)
@@ -72,7 +73,7 @@ public:
     //   symbol,tick_size,lot_size[,attr=value...]       e.g.  ES,0.25,1,max_qty=500
     //
     //   tick_size  decimal price ("0.05" = 5 ticks); lot_size an integer
-    //   attributes min_qty=N  max_qty=N  band_bps=N  reference=PRICE
+    //   attributes min_qty=N  max_qty=N  band_bps=N  halt_bps=N  reference=PRICE
     struct Instrument {
         Symbol          symbol;
         InstrumentRules rules;
