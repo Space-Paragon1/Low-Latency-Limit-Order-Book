@@ -21,6 +21,13 @@ struct GatewayConfig {
     std::string    instruments_path;         // reference data; when set only these symbols trade
     std::string    users_path;               // users file (see Auth.h); when set, logon is required
     int            logon_timeout_ms{5000};   // with a users file: drop sessions not logged on by then
+    // Per-session request rate (new orders, cancels, replaces, admin), as a
+    // token bucket.  Over the limit, requests are rejected with RATE_LIMITED,
+    // except cancels, which always go through (they still count).  After
+    // rate_drop_after over-limit requests in a row the session is dropped.
+    std::uint32_t  max_msgs_per_sec{0};      // 0 = no limit
+    std::uint32_t  msg_burst{0};             // bucket size; 0 = one second's worth
+    std::uint32_t  rate_drop_after{100};     // 0 = never drop
     JournalOptions journal_options{1 << 20, 1, 0};   // default: hand each record to the OS
     std::size_t    max_write_buffer{16 << 20};       // per session; slower clients are dropped
     bool           busy_poll{false};         // spin on poll(0) instead of sleeping in poll
@@ -35,6 +42,8 @@ struct GatewayStats {
     std::uint64_t logons{0};             // successful logons
     std::uint64_t logon_rejects{0};      // bad credentials, no logon, second logon, timeout
     std::uint64_t admin_requests{0};     // halt / resume requests (including refused ones)
+    std::uint64_t rate_limited{0};       // requests over the session's rate
+    std::uint64_t rate_limit_drops{0};   // sessions dropped for staying over it
     std::uint64_t trades{0};
     std::uint64_t expired{0};            // GTD orders expired
     std::uint64_t status_changes{0};     // halts and resumes published

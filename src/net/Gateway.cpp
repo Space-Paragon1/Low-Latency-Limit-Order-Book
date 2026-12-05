@@ -4,6 +4,7 @@
 #include "lob/Snapshot.h"
 #include "lob/net/Auth.h"
 #include "lob/net/Protocol.h"
+#include "lob/net/RateLimiter.h"
 #include "lob/net/Socket.h"
 
 #include <algorithm>
@@ -22,6 +23,12 @@ namespace lob::net {
 
 namespace {
 
+std::uint64_t steadyNs() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
 Timestamp wallClockNs() noexcept {
     return static_cast<Timestamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
@@ -37,6 +44,8 @@ struct Gateway::Impl {
         Role                                         role{Role::TRADER};
         bool                                         logged_on{false};
         std::chrono::steady_clock::time_point        opened;
+        TokenBucket                                  bucket;
+        std::uint32_t                                over_limit{0};   // over-limit requests in a row
         Fd                                           fd;
         std::vector<unsigned char>                   in;
         std::vector<unsigned char>                   out;
@@ -338,6 +347,10 @@ struct Gateway::Impl {
 
     void onAdmin(Session& s, const Admin& m) {
         ++stats.admin_requests;
+        if (!admit(s)) {
+            send(s, AdminAck{m.symbol, m.action, RejectReason::RATE_LIMITED, statusOf(m.symbol)});
+            return;
+        }
         if (s.role != Role::ADMIN) {
             send(s, AdminAck{m.symbol, m.action, RejectReason::NOT_AUTHORIZED, statusOf(m.symbol)});
             return;
@@ -349,7 +362,28 @@ struct Gateway::Impl {
                          statusOf(m.symbol)});
     }
 
+    // Takes a token for one request; false if the session is over its rate.
+    // After config.rate_drop_after over-limit requests in a row the session is
+    // dropped (and cancel-on-disconnect pulls its orders).
+    bool admit(Session& s) {
+        if (!s.bucket.enabled()) return true;
+        if (s.bucket.tryTake(steadyNs())) {
+            s.over_limit = 0;
+            return true;
+        }
+        ++stats.rate_limited;
+        if (config.rate_drop_after != 0 && ++s.over_limit >= config.rate_drop_after) {
+            s.closing = true;
+            ++stats.rate_limit_drops;
+        }
+        return false;
+    }
+
     void onNewOrder(Session& s, const NewOrder& m) {
+        if (!admit(s)) {
+            send(s, Rejected{m.cl_ord_id, RejectReason::RATE_LIMITED});
+            return;
+        }
         s.ordered = true;
         if (s.live.count(m.cl_ord_id) != 0) {
             send(s, Rejected{m.cl_ord_id, RejectReason::DUPLICATE_ORDER_ID});
@@ -377,6 +411,7 @@ struct Gateway::Impl {
     }
 
     void onCancel(Session& s, const Cancel& m) {
+        (void)admit(s);   // counted, but never refused: a throttled client can always cut its risk
         const auto it = s.live.find(m.cl_ord_id);
         if (it == s.live.end()) {
             send(s, CancelRejected{m.cl_ord_id, RejectReason::UNKNOWN_ORDER});
@@ -394,6 +429,10 @@ struct Gateway::Impl {
     }
 
     void onReplace(Session& s, const Replace& m) {
+        if (!admit(s)) {
+            send(s, CancelRejected{m.orig_cl_ord_id, RejectReason::RATE_LIMITED});
+            return;
+        }
         const auto it = s.live.find(m.orig_cl_ord_id);
         if (it == s.live.end()) {
             send(s, CancelRejected{m.orig_cl_ord_id, RejectReason::UNKNOWN_ORDER});
@@ -518,6 +557,10 @@ struct Gateway::Impl {
             s->id     = next_session++;
             s->owner  = s->id;
             s->opened = std::chrono::steady_clock::now();
+            if (config.max_msgs_per_sec != 0)
+                s->bucket = TokenBucket(config.max_msgs_per_sec,
+                                        config.msg_burst != 0 ? config.msg_burst : config.max_msgs_per_sec,
+                                        steadyNs());
             ++stats.sessions_accepted;
             sessions.emplace(s->id, std::move(s));
         }

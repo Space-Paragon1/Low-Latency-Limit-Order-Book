@@ -616,3 +616,102 @@ TEST(gateway_admin_halt_is_journaled_and_survives_a_restart) {
     h.stop();
     fs::remove_all(dir);
 }
+
+// ─── Rate limiting ────────────────────────────────────────────────────────────
+
+namespace {
+
+GatewayConfig rateLimited(std::uint32_t per_sec, std::uint32_t burst, std::uint32_t drop_after) {
+    GatewayConfig cfg;
+    cfg.max_msgs_per_sec = per_sec;
+    cfg.msg_burst        = burst;
+    cfg.rate_drop_after  = drop_after;
+    return cfg;
+}
+
+// Several messages in one write, so the gateway sees them in one pass.
+class Batch {
+public:
+    template <class M>
+    Batch& add(const M& m) {
+        unsigned char buf[kMaxMessageSize];
+        bytes_.insert(bytes_.end(), buf, buf + encode(m, buf));
+        return *this;
+    }
+    void sendTo(OrderEntryClient& c) const { c.sendRaw(bytes_.data(), bytes_.size()); }
+
+private:
+    std::vector<unsigned char> bytes_;
+};
+
+}  // namespace
+
+TEST(gateway_rate_limit_rejects_requests_over_the_limit_but_never_cancels) {
+    Harness h(rateLimited(2, 4, 1000));   // 2/s, bursts of 4
+    auto    c = h.connect();
+    Batch   b;
+    for (std::uint64_t id = 1; id <= 6; ++id) b.add(limit(id, Side::BUY, 9900, 1));
+    b.add(Cancel{1}).add(Replace{2, 20, 9800, 1});
+    b.sendTo(c);
+    for (int i = 0; i < 4; ++i) expect<Accepted>(c);
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::RATE_LIMITED);
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::RATE_LIMITED);
+    ASSERT_EQ(expect<Cancelled>(c).cl_ord_id, 1u);   // the cancel still goes through
+    ASSERT_TRUE(expect<CancelRejected>(c).reason == RejectReason::RATE_LIMITED);
+    // The bucket refills at 2 per second.
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    c.send(limit(7, Side::BUY, 9900, 1));
+    expect<Accepted>(c);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().rate_limited, 4u);   // two orders, the cancel, the replace
+    ASSERT_EQ(h.gw->stats().rate_limit_drops, 0u);
+}
+
+TEST(gateway_rate_limit_drops_a_session_that_keeps_sending) {
+    Harness h(rateLimited(1, 1, 3));
+    auto    c = h.connect();
+    c.send(limit(1, Side::SELL, 10100, 5));   // takes the only token, and rests
+    expect<Accepted>(c);
+    Batch b;
+    for (std::uint64_t id = 2; id <= 6; ++id) b.add(limit(id, Side::SELL, 10100, 5));
+    b.sendTo(c);
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::RATE_LIMITED);
+    ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::RATE_LIMITED);
+    ASSERT_TRUE(c.waitClosed(kTimeoutMs));   // the third in a row drops the session
+    h.stop();
+    ASSERT_EQ(h.gw->stats().rate_limited, 3u);
+    ASSERT_EQ(h.gw->stats().rate_limit_drops, 1u);
+    for (const BookState& book : h.gw->engine().exportState())
+        ASSERT_TRUE(book.orders.empty());   // cancel-on-disconnect pulled the resting order
+}
+
+TEST(gateway_rate_limit_is_per_session) {
+    Harness h(rateLimited(1, 2, 1000));
+    auto    a = h.connect();
+    auto    b = h.connect();
+    Batch   burst;
+    for (std::uint64_t id = 1; id <= 3; ++id) burst.add(limit(id, Side::BUY, 9900, 1));
+    burst.sendTo(a);
+    expect<Accepted>(a);
+    expect<Accepted>(a);
+    ASSERT_TRUE(expect<Rejected>(a).reason == RejectReason::RATE_LIMITED);
+    b.send(limit(1, Side::BUY, 9900, 1));   // another session has its own bucket
+    expect<Accepted>(b);
+}
+
+TEST(gateway_rate_limit_drop_counts_only_consecutive_over_limit_requests) {
+    Harness h(rateLimited(5, 1, 2));   // dropped after 2 over-limit requests in a row
+    auto    c = h.connect();
+    for (std::uint64_t id = 1; id <= 6; id += 2) {
+        Batch b;
+        b.add(limit(id, Side::BUY, 9900, 1)).add(limit(id + 1, Side::BUY, 9900, 1));
+        b.sendTo(c);
+        expect<Accepted>(c);
+        ASSERT_TRUE(expect<Rejected>(c).reason == RejectReason::RATE_LIMITED);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));   // > one token
+    }
+    c.send(limit(7, Side::BUY, 9900, 1));   // three over-limit requests, never two in a row
+    expect<Accepted>(c);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().rate_limit_drops, 0u);
+}

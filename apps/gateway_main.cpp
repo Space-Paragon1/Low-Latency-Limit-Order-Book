@@ -2,7 +2,8 @@
 //
 //   lob_gateway [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]
 //               [--journal PATH] [--instruments PATH] [--users PATH]
-//               [--logon-timeout MS] [--busy-poll]
+//               [--logon-timeout MS] [--rate N] [--burst N]
+//               [--rate-drop-after N] [--busy-poll]
 //   lob_gateway --hash-token < token.txt
 //
 //   --md 239.1.1.1:30001   publish market data to a multicast group
@@ -15,6 +16,11 @@
 //                          must log on, and owner ids and roles come from it
 //   --logon-timeout MS     with --users: drop sessions not logged on by then
 //                          (default 5000)
+//   --rate N               per-session limit of N requests per second
+//                          (cancels are never refused, but count)
+//   --burst N              requests allowed in a burst (default: N of --rate)
+//   --rate-drop-after N    drop a session after N over-limit requests in a
+//                          row (default 100, 0 = never)
 //   --hash-token           read a token from stdin and print the SHA-256 the
 //                          users file expects (stdin keeps it out of shell
 //                          history and the process list)
@@ -66,6 +72,12 @@ bool parseArgs(int argc, char** argv, lob::net::GatewayConfig& c) {
             c.users_path = v;
         } else if (a == "--logon-timeout" && (v = next())) {
             c.logon_timeout_ms = std::atoi(v);
+        } else if (a == "--rate" && (v = next())) {
+            c.max_msgs_per_sec = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (a == "--burst" && (v = next())) {
+            c.msg_burst = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (a == "--rate-drop-after" && (v = next())) {
+            c.rate_drop_after = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         } else {
             return false;
         }
@@ -97,7 +109,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]"
                      " [--journal PATH] [--instruments PATH] [--users PATH] [--logon-timeout MS]"
-                     " [--busy-poll]\n       %s --hash-token < token.txt\n",
+                     " [--rate N] [--burst N] [--rate-drop-after N] [--busy-poll]\n       %s --hash-token < token.txt\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -113,6 +125,7 @@ int main(int argc, char** argv) {
                         cfg.journal_path.c_str(), static_cast<unsigned long long>(st.recovered_events),
                         static_cast<unsigned long long>(st.recovered_cancels));
         if (!cfg.users_path.empty()) std::printf(", logon required (users %s)", cfg.users_path.c_str());
+        if (cfg.max_msgs_per_sec != 0) std::printf(", %u requests/s per session", cfg.max_msgs_per_sec);
         std::printf("\n");
         std::fflush(stdout);
         gw.run(g_stop);

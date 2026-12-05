@@ -146,6 +146,7 @@ if(LOB_BUILD_TESTS)
         tests/test_journal.cpp
         tests/test_fuzz.cpp
         tests/test_auth.cpp
+        tests/test_session_controls.cpp
     )
     if(LOB_HAS_NET)
         target_sources(lob_tests PRIVATE tests/test_gateway.cpp)

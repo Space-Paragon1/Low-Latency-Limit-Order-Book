@@ -85,8 +85,9 @@ enum class RejectReason : std::uint8_t {
     MARKET_HALTED,          // the symbol is halted: only cancels are accepted
     // Gateway only (never produced by the engine):
     NOT_AUTHORIZED,         // the request needs a role the session's user does not have
+    RATE_LIMITED,           // the session is over its request rate
 };
-inline constexpr std::size_t kRejectReasonCount = 15;
+inline constexpr std::size_t kRejectReasonCount = 16;
 
 enum class TradingStatus : std::uint8_t { TRADING, HALTED };
 enum class HaltReason : std::uint8_t {
@@ -176,6 +177,7 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::PRICE_OUT_OF_BAND:        return "PRICE_OUT_OF_BAND";
         case RejectReason::MARKET_HALTED:            return "MARKET_HALTED";
         case RejectReason::NOT_AUTHORIZED:           return "NOT_AUTHORIZED";
+        case RejectReason::RATE_LIMITED:             return "RATE_LIMITED";
     }
     return "?";
 }
