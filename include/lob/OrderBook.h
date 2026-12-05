@@ -308,10 +308,6 @@ private:
     Price       session_reference_{0};
     TradingStatus status_{TradingStatus::TRADING};
     HaltReason    halt_reason_{HaltReason::NONE};
-    // Trade price range of the whole current operation (circuit breaker).
-    Price       op_high_{0};
-    Price       op_low_{0};
-    bool        op_traded_{false};
     // Trade price range of the current stop-election round.
     Price       round_high_{0};
     Price       round_low_{0};

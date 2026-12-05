@@ -71,7 +71,6 @@ void OrderBook::beginOp() noexcept {
     cancels_.clear();
     expired_.clear();
     round_traded_ = false;
-    op_traded_    = false;
 }
 
 MatchResult OrderBook::finish(MatchResult r, const Top& before) noexcept {
@@ -79,16 +78,21 @@ MatchResult OrderBook::finish(MatchResult r, const Top& before) noexcept {
     r.stp_cancels = CancelSpan(cancels_.data(), cancels_.size());
     r.expired     = CancelSpan(expired_.data(), expired_.size());
     r.tob_changed = !(top() == before);
-    if (op_traded_ && status_ == TradingStatus::TRADING) checkBreaker(r);
+    if (rules_.halt_bps != 0 && !trades_.empty() && status_ == TradingStatus::TRADING) checkBreaker(r);
     return r;
 }
 
 // Halts the book if this operation printed beyond the circuit-breaker range.
 // The operation itself (including its stop cascade) has already completed.
+// Only called when the breaker is on and the operation traded, so the hot
+// path pays nothing for it otherwise.
 void OrderBook::checkBreaker(MatchResult& r) noexcept {
-    if (rules_.halt_bps == 0 || session_reference_ == 0) return;
-    const Price w = rules_.haltWidth(session_reference_);
-    if (op_high_ > session_reference_ + w || op_low_ < session_reference_ - w) {
+    const Price w  = rules_.haltWidth(session_reference_);
+    const Price hi = session_reference_ + w;
+    const Price lo = session_reference_ - w;
+    const bool breached = std::any_of(trades_.begin(), trades_.end(),
+                                      [&](const Trade& t) { return t.price > hi || t.price < lo; });
+    if (breached) {
         status_         = TradingStatus::HALTED;
         halt_reason_    = HaltReason::CIRCUIT_BREAKER;
         r.status_changed = true;
@@ -195,14 +199,6 @@ bool OrderBook::canFill(const Aggressor& a) const noexcept {
 void OrderBook::recordTrade(Price px) noexcept {
     last_trade_price_ = px;
     if (session_reference_ == 0) session_reference_ = px;   // first trade of the session
-    if (!op_traded_) {
-        op_high_   = px;
-        op_low_    = px;
-        op_traded_ = true;
-    } else {
-        op_high_ = std::max(op_high_, px);
-        op_low_  = std::min(op_low_, px);
-    }
     if (!round_traded_) {
         round_high_   = px;
         round_low_    = px;
