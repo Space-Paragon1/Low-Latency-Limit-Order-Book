@@ -306,6 +306,43 @@ TEST(gateway_enforces_instrument_rules) {
     fs::remove(file);
 }
 
+TEST(gateway_circuit_breaker_halts_trading_and_publishes_status) {
+    const fs::path file = fs::temp_directory_path() / "lob_gateway_breaker.csv";
+    {
+        std::ofstream out(file);
+        out << "AAPL,0.01,1,halt_bps=500,reference=100.00\n";   // trades must stay within 5%
+    }
+    GatewayConfig cfg;
+    cfg.instruments_path = file.string();
+    Harness h(cfg);
+    auto    maker = h.connect();
+    auto    taker = h.connect();
+    maker.send(limit(1, Side::BUY, 9900, 10));
+    expect<Accepted>(maker);
+    maker.send(limit(2, Side::SELL, 10600, 10));   // 6% above the reference: resting is fine
+    expect<Accepted>(maker);
+    taker.send(limit(1, Side::BUY, 10600, 4));
+    expect<Accepted>(taker);
+    ASSERT_EQ(expect<Executed>(taker).qty, 4u);       // the trade goes through...
+    ASSERT_EQ(expect<Executed>(maker).leaves_qty, 6u);
+    const auto st = h.nextMd<MdStatus>();             // ...then the book halts
+    ASSERT_TRUE(st.status == TradingStatus::HALTED);
+    ASSERT_TRUE(st.reason == HaltReason::CIRCUIT_BREAKER);
+    ASSERT_EQ(st.symbol, Symbol("AAPL"));
+
+    taker.send(limit(2, Side::BUY, 10600, 1));
+    ASSERT_TRUE(expect<Rejected>(taker).reason == RejectReason::MARKET_HALTED);
+    taker.send(market(3, Side::SELL, 1));
+    ASSERT_TRUE(expect<Rejected>(taker).reason == RejectReason::MARKET_HALTED);
+    maker.send(Replace{1, 3, 9950, 10});
+    ASSERT_TRUE(expect<CancelRejected>(maker).reason == RejectReason::MARKET_HALTED);
+    maker.send(Cancel{2});                            // cancels are still accepted
+    ASSERT_EQ(expect<Cancelled>(maker).qty, 6u);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().status_changes, 1u);
+    fs::remove(file);
+}
+
 TEST(gateway_cancels_orders_on_disconnect) {
     Harness h;
     {

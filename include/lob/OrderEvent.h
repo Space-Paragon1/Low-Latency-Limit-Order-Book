@@ -114,11 +114,17 @@ struct OrderEvent {
     }
 
     // Administrative: expire every GTD order on `sym` whose expiry is <= ts.
-    static OrderEvent expire(Timestamp ts, Symbol sym) noexcept {
+    static OrderEvent expire(Timestamp ts, Symbol sym) noexcept { return admin(ts, sym, OrderType::EXPIRE); }
+    // Administrative: halt / resume trading on `sym`.
+    static OrderEvent halt  (Timestamp ts, Symbol sym) noexcept { return admin(ts, sym, OrderType::HALT); }
+    static OrderEvent resume(Timestamp ts, Symbol sym) noexcept { return admin(ts, sym, OrderType::RESUME); }
+
+    // Any administrative event (EXPIRE, HALT, RESUME).
+    static OrderEvent admin(Timestamp ts, Symbol sym, OrderType type) noexcept {
         OrderEvent e;
         e.timestamp = ts;
         e.symbol    = sym;
-        e.type      = OrderType::EXPIRE;
+        e.type      = type;
         return e;
     }
 

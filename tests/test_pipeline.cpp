@@ -145,6 +145,11 @@ TEST(tick_clock_is_monotonic_and_calibrated) {
 
 namespace {
 
+std::string flattenStatus(const StatusUpdate& u) {
+    return "S " + std::to_string(u.timestamp) + ' ' + u.symbol.str() + ' ' +
+           std::string(toString(u.status)) + ' ' + std::string(toString(u.reason));
+}
+
 // Single-threaded reference output: the exact message stream the pipeline
 // must reproduce, flattened to text.
 std::vector<std::string> referenceStream(const std::vector<OrderEvent>& events) {
@@ -152,6 +157,7 @@ std::vector<std::string> referenceStream(const std::vector<OrderEvent>& events) 
     MatchingEngine           engine(1024);
     engine.setTradeHandler([&](const Trade& t) { out.push_back("T " + MessageParser::tradeToCsv(t)); });
     engine.setTOBHandler([&](const TOBUpdate& u) { out.push_back("Q " + MessageParser::tobToCsv(u)); });
+    engine.setStatusHandler([&](const StatusUpdate& u) { out.push_back(flattenStatus(u)); });
     for (const auto& ev : events) {
         const MatchResult r = engine.processEvent(ev);
         out.push_back("R " + std::string(toString(r.status)) + ' ' +
@@ -164,6 +170,7 @@ std::vector<std::string> referenceStream(const std::vector<OrderEvent>& events) 
 std::string flatten(const OutboundMsg& m) {
     if (const auto* t = std::get_if<Trade>(&m.body)) return "T " + MessageParser::tradeToCsv(*t);
     if (const auto* u = std::get_if<TOBUpdate>(&m.body)) return "Q " + MessageParser::tobToCsv(*u);
+    if (const auto* u = std::get_if<StatusUpdate>(&m.body)) return flattenStatus(*u);
     const auto& r = std::get<ExecReport>(m.body);
     return "R " + std::string(toString(r.status)) + ' ' + std::string(toString(r.reject_reason)) +
            ' ' + std::to_string(r.filled_qty) + ' ' + std::to_string(r.leaves_qty);

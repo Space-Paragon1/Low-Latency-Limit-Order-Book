@@ -524,11 +524,7 @@ private:
         return e;
     }
 
-    static OrderEvent admin(Timestamp ts, OrderType type) {
-        OrderEvent e = OrderEvent::expire(ts, th::kSym);
-        e.type       = type;
-        return e;
-    }
+    static OrderEvent admin(Timestamp ts, OrderType type) { return OrderEvent::admin(ts, th::kSym, type); }
 
     int  pct()  { return static_cast<int>(rng_() % 100); }
     bool coin() { return (rng_() & 1) != 0; }

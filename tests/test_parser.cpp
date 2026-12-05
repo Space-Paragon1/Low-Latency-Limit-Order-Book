@@ -119,6 +119,18 @@ TEST(parse_gtd_and_expire_events) {
     ASSERT_EQ(ev->symbol, Symbol("AAPL"));
 }
 
+TEST(parse_halt_and_resume_events) {
+    auto ev = MessageParser::parseCSVLine("30,AAPL,HALT");
+    ASSERT_TRUE(ev.has_value());
+    ASSERT_EQ(ev->type, OrderType::HALT);
+    ASSERT_EQ(ev->timestamp, 30u);
+    ASSERT_EQ(ev->symbol, Symbol("AAPL"));
+    ev = MessageParser::parseCSVLine("31, AAPL , resume");
+    ASSERT_TRUE(ev.has_value());
+    ASSERT_EQ(ev->type, OrderType::RESUME);
+    ASSERT_FALSE(MessageParser::parseCSVLine("32,AAPL,HALT,1").has_value());
+}
+
 TEST(parse_comments_and_blanks_are_skipped) {
     ASSERT_EQ(MessageParser::parseLine("# a comment").kind, Kind::SKIP);
     ASSERT_EQ(MessageParser::parseLine("   ").kind, Kind::SKIP);

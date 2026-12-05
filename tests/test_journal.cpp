@@ -8,6 +8,7 @@
 #include "lob/MessageParser.h"
 #include "lob/Snapshot.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -107,6 +108,8 @@ TEST(event_codec_round_trips_every_field) {
     extreme.expire_time  = ~Timestamp{0} - 1;
     events.push_back(extreme);
     events.push_back(OrderEvent::expire(99, Symbol("AAA")));
+    events.push_back(OrderEvent::halt(100, Symbol("AAA")));
+    events.push_back(OrderEvent::resume(101, Symbol("AAA")));
     unsigned char buf[kEncodedEventSize];
     for (const OrderEvent& ev : events) {
         encodeEvent(ev, buf);
@@ -304,6 +307,9 @@ TEST(book_state_import_rejects_inconsistent_state) {
     ASSERT_TRUE(bad([](BookState& s) { s.orders[0].display_qty = 3; }));             // peak w/o reserve
     ASSERT_TRUE(bad([](BookState& s) { s.orders[0].tif = TimeInForce::GTD; }));      // GTD w/o expiry
     ASSERT_TRUE(bad([](BookState& s) { s.orders[0].expire_time = 9; }));             // expiry w/o GTD
+    ASSERT_TRUE(bad([](BookState& s) { s.status = TradingStatus::HALTED; }));         // halt w/o reason
+    ASSERT_TRUE(bad([](BookState& s) { s.halt_reason = HaltReason::ADMIN; }));        // reason w/o halt
+    ASSERT_TRUE(bad([](BookState& s) { s.session_reference = -1; }));                // negative reference
     ASSERT_FALSE(bad([](BookState&) {}));
 }
 
@@ -311,8 +317,13 @@ TEST(snapshot_file_round_trip_and_corruption_detection) {
     TempDir        dir;
     MatchingEngine engine(1024);
     for (const auto& ev : th::randomFlow(3000, 21)) engine.processEvent(ev);
-    const Snapshot snap = takeSnapshot(engine, 3000);
+    engine.processEvent(OrderEvent::halt(3001, Symbol("BBB")));
+    const Snapshot snap = takeSnapshot(engine, 3001);
     ASSERT_GT(snap.books.size(), 1u);
+    const bool any_halted = std::any_of(snap.books.begin(), snap.books.end(), [](const BookState& b) {
+        return b.status == TradingStatus::HALTED && b.halt_reason == HaltReason::ADMIN;
+    });
+    ASSERT_TRUE(any_halted);
     const auto path = dir.file("snap.bin");
     writeSnapshot(snap, path);
     ASSERT_FALSE(fs::exists(path + ".tmp"));

@@ -1,4 +1,5 @@
-// Market rules: good-till-date expiry, instrument rules.
+// Market rules: good-till-date expiry, instrument rules, price bands, trading
+// halts and the circuit breaker.
 
 #include "helpers.h"
 
@@ -8,6 +9,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
 using namespace lob;
 using namespace th;
@@ -464,4 +467,223 @@ TEST(instrument_band_attributes_parse) {
     ASSERT_EQ(r.instrument.rules.reference_price, 450000);
     ASSERT_TRUE(MessageParser::parseInstrumentLine("ES,0.25,1,reference=4500.10").kind == Kind::INVALID);
     ASSERT_TRUE(MessageParser::parseInstrumentLine("ES,0.25,1,band_bps=100001").kind == Kind::INVALID);
+}
+
+// ─── Trading halts and circuit breaker ───────────────────────────────────────
+
+namespace {
+
+// Circuit breaker 5% around 100.00: trades must print within [95.00, 105.00].
+InstrumentRules breaker(Price reference = 10000) {
+    InstrumentRules r;
+    r.halt_bps        = 500;
+    r.reference_price = reference;
+    return r;
+}
+
+}  // namespace
+
+TEST(halt_rejects_new_business_but_accepts_cancels) {
+    OrderBook book(kSym);
+    book.addLimit(buy(1, 9900, 10));
+    book.addLimit(sell(2, 10100, 10));
+    book.addStop(stopMkt(3, Side::BUY, 10200, 5));
+    auto r = book.apply(OrderEvent::halt(3, kSym));
+    ASSERT_TRUE(r.status_changed);
+    ASSERT_FALSE(r.tob_changed);
+    ASSERT_TRUE(book.halted());
+    ASSERT_EQ(book.haltReason(), HaltReason::ADMIN);
+    const StatusUpdate s = book.makeStatus(3);
+    ASSERT_EQ(s.timestamp, 3u);
+    ASSERT_EQ(s.symbol, kSym);
+    ASSERT_EQ(s.status, TradingStatus::HALTED);
+    ASSERT_EQ(s.reason, HaltReason::ADMIN);
+    ASSERT_FALSE(book.halt(3).status_changed);   // already halted
+
+    ASSERT_EQ(book.addLimit(buy(4, 10100, 5)).reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_EQ(book.addLimit(buy(5, 9000, 5)).reject_reason, RejectReason::MARKET_HALTED);   // even passive
+    ASSERT_EQ(book.addMarket(mktSell(6, 5)).reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_EQ(book.addStop(stopMkt(7, Side::SELL, 9800, 5)).reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_EQ(book.replace(replace(1, 8, 9950, 10)).reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_TRUE(book.contains(1));
+    ASSERT_FALSE(book.contains(4));
+    // Cancels still work, for resting orders and pending stops.
+    ASSERT_EQ(book.cancel(2, 8).status, OrderStatus::CANCELLED);
+    ASSERT_EQ(book.cancel(3, 8).status, OrderStatus::CANCELLED);
+    ASSERT_EQ(book.pendingStopCount(), 0u);
+    ASSERT_VALID(book);
+
+    r = book.apply(OrderEvent::resume(9, kSym));
+    ASSERT_TRUE(r.status_changed);
+    ASSERT_EQ(book.status(), TradingStatus::TRADING);
+    ASSERT_EQ(book.haltReason(), HaltReason::NONE);
+    ASSERT_FALSE(book.resume(9).status_changed);   // already trading
+    ASSERT_TRUE(book.addLimit(buy(10, 9950, 5)).accepted());
+    ASSERT_VALID(book);
+}
+
+TEST(halted_book_still_expires_gtd_orders) {
+    OrderBook book(kSym);
+    book.addLimit(gtdBuy(1, 9900, 10, 50));
+    book.addLimit(gtdSell(2, 10100, 10, 80));
+    book.halt(3);
+    // Rejected because of the halt, but the expiry due at 60 still runs.
+    auto r = book.addLimit(at(sell(3, 9900, 10), 60));
+    ASSERT_EQ(r.reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_EQ(r.expired.size(), 1u);
+    ASSERT_EQ(r.expired[0], (EngineCancel{1, 10}));
+    r = book.expire(80);
+    ASSERT_EQ(r.expired.size(), 1u);
+    ASSERT_EQ(book.gtdCount(), 0u);
+    ASSERT_TRUE(book.halted());
+    ASSERT_VALID(book);
+}
+
+TEST(circuit_breaker_halts_after_the_event_that_breached_it) {
+    OrderBook book(kSym, 64, breaker());
+    ASSERT_EQ(book.sessionReference(), 10000);
+    book.addLimit(sell(1, 10400, 5));
+    book.addLimit(sell(2, 10600, 5));
+    book.addLimit(sell(3, 10800, 5));
+    auto r = book.addLimit(buy(4, 10600, 10));   // 104.00 is inside the range, 106.00 is not
+    ASSERT_EQ(r.trades.size(), 2u);              // the order completes first...
+    ASSERT_EQ(r.status, OrderStatus::FILLED);
+    ASSERT_TRUE(r.status_changed);               // ...then the book halts
+    ASSERT_TRUE(book.halted());
+    ASSERT_EQ(book.haltReason(), HaltReason::CIRCUIT_BREAKER);
+    ASSERT_EQ(book.addLimit(buy(5, 10800, 5)).reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_FALSE(book.halt(5).status_changed);   // an admin halt does not replace the reason
+    ASSERT_EQ(book.haltReason(), HaltReason::CIRCUIT_BREAKER);
+    ASSERT_EQ(book.sessionReference(), 10000);   // unchanged while halted
+    // RESUME re-anchors the range on the last trade: [100.70, 111.30].
+    ASSERT_TRUE(book.resume(6).status_changed);
+    ASSERT_EQ(book.sessionReference(), 10600);
+    r = book.addLimit(buy(7, 10800, 5));
+    ASSERT_EQ(r.trades.size(), 1u);
+    ASSERT_FALSE(r.status_changed);
+    ASSERT_FALSE(book.halted());
+    ASSERT_VALID(book);
+}
+
+TEST(circuit_breaker_range_edges_are_inclusive) {
+    auto halts = [](Price px) {
+        OrderBook book(kSym, 64, breaker());
+        book.addLimit(sell(1, px, 1));
+        return book.addLimit(buy(2, px, 1)).status_changed;
+    };
+    ASSERT_FALSE(halts(10500));
+    ASSERT_TRUE(halts(10501));
+    ASSERT_FALSE(halts(9500));
+    ASSERT_TRUE(halts(9499));
+}
+
+TEST(circuit_breaker_anchors_on_the_first_trade_without_a_reference) {
+    OrderBook book(kSym, 64, breaker(0));
+    ASSERT_EQ(book.sessionReference(), 0);
+    book.addLimit(sell(1, 20000, 1));
+    book.addLimit(sell(2, 21100, 1));
+    auto r = book.addLimit(buy(3, 20000, 1));   // the first trade sets the reference: [190.00, 210.00]
+    ASSERT_FALSE(r.status_changed);
+    ASSERT_EQ(book.sessionReference(), 20000);
+    r = book.addLimit(buy(4, 21100, 1));
+    ASSERT_TRUE(r.status_changed);
+    ASSERT_EQ(book.haltReason(), HaltReason::CIRCUIT_BREAKER);
+}
+
+TEST(circuit_breaker_lets_the_stop_cascade_finish) {
+    OrderBook book(kSym, 64, breaker());
+    book.addLimit(sell(1, 10200, 5));
+    book.addLimit(sell(2, 11000, 5));
+    book.addStop(stopMkt(3, Side::BUY, 10200, 5));
+    auto r = book.addLimit(buy(4, 10200, 5));   // trades at 102.00 and elects the stop
+    ASSERT_EQ(r.trades.size(), 2u);             // the stop buys at 110.00 within the same event
+    ASSERT_EQ(r.trades[1].price, 11000);
+    ASSERT_TRUE(r.status_changed);
+    ASSERT_EQ(book.haltReason(), HaltReason::CIRCUIT_BREAKER);
+    ASSERT_EQ(book.pendingStopCount(), 0u);
+    ASSERT_VALID(book);
+}
+
+TEST(circuit_breaker_off_never_halts) {
+    OrderBook book(kSym, 64, banded(0));   // a band but no breaker
+    book.addLimit(sell(1, 10000, 1));
+    book.addLimit(buy(2, 10000, 1));
+    book.addLimit(sell(3, 10500, 1));
+    ASSERT_FALSE(book.addLimit(buy(4, 10500, 1)).status_changed);
+    ASSERT_FALSE(book.halted());
+}
+
+TEST(halt_status_survives_book_state_round_trip) {
+    OrderBook book(kSym, 64, breaker());
+    book.addLimit(buy(1, 9900, 4));
+    book.addLimit(sell(2, 10600, 5));
+    book.addLimit(buy(3, 10600, 2));   // prints at 106.00: halted
+    ASSERT_TRUE(book.halted());
+    const BookState st = book.exportState();
+    ASSERT_EQ(st.status, TradingStatus::HALTED);
+    ASSERT_EQ(st.halt_reason, HaltReason::CIRCUIT_BREAKER);
+    ASSERT_EQ(st.session_reference, 10000);
+    OrderBook copy = OrderBook::fromState(st, 64, breaker());
+    ASSERT_VALID(copy);
+    ASSERT_TRUE(copy.exportState() == st);
+    ASSERT_EQ(copy.haltReason(), HaltReason::CIRCUIT_BREAKER);
+    ASSERT_EQ(copy.addLimit(buy(4, 9900, 1)).reject_reason, RejectReason::MARKET_HALTED);
+    ASSERT_TRUE(copy.cancel(1, 4).status == OrderStatus::CANCELLED);
+    ASSERT_TRUE(book.cancel(1, 4).status == OrderStatus::CANCELLED);
+    book.resume(5);
+    copy.resume(5);
+    ASSERT_EQ(copy.sessionReference(), 10600);
+    ASSERT_TRUE(book.exportState() == copy.exportState());
+}
+
+TEST(engine_halts_resumes_and_reports_status_after_trades_and_quotes) {
+    MatchingEngine    engine;
+    std::vector<char> seen;   // handler call order
+    std::vector<StatusUpdate> updates;
+    engine.setTradeHandler([&](const Trade&) { seen.push_back('T'); });
+    engine.setTOBHandler([&](const TOBUpdate&) { seen.push_back('Q'); });
+    engine.setStatusHandler([&](const StatusUpdate& u) {
+        seen.push_back('S');
+        updates.push_back(u);
+    });
+    const Symbol xyz("XYZ");
+    // RESUME of a symbol with no book is a no-op and creates nothing.
+    ASSERT_FALSE(engine.processEvent(OrderEvent::resume(1, xyz)).status_changed);
+    ASSERT_EQ(engine.bookCount(), 0u);
+    // HALT creates the book, so a symbol can be halted before its first order.
+    ASSERT_TRUE(engine.processEvent(OrderEvent::halt(2, xyz)).status_changed);
+    ASSERT_EQ(engine.bookCount(), 1u);
+    ASSERT_EQ(updates.size(), 1u);
+    ASSERT_EQ(updates[0].timestamp, 2u);
+    ASSERT_EQ(updates[0].symbol, xyz);
+    ASSERT_EQ(updates[0].status, TradingStatus::HALTED);
+    ASSERT_EQ(updates[0].reason, HaltReason::ADMIN);
+    const auto r = engine.processEvent(OrderEvent::limit(3, xyz, 1, Side::BUY, 10000, 5));
+    ASSERT_EQ(r.reject_reason, RejectReason::MARKET_HALTED);
+    engine.processEvent(OrderEvent::resume(4, xyz));
+    ASSERT_EQ(updates.size(), 2u);
+    ASSERT_EQ(updates[1].status, TradingStatus::TRADING);
+    ASSERT_EQ(updates[1].reason, HaltReason::NONE);
+
+    // A breaker trip is reported after the trade and the quote that caused it.
+    const Symbol brk("BRK");
+    engine.setInstrument(brk, breaker());
+    engine.processEvent(OrderEvent::limit(5, brk, 2, Side::SELL, 11000, 5));
+    seen.clear();
+    engine.processEvent(OrderEvent::limit(6, brk, 3, Side::BUY, 11000, 5));
+    ASSERT_EQ(std::string(seen.begin(), seen.end()), "TQS");
+    ASSERT_EQ(updates.back().symbol, brk);
+    ASSERT_EQ(updates.back().timestamp, 6u);
+    ASSERT_EQ(updates.back().reason, HaltReason::CIRCUIT_BREAKER);
+    ASSERT_TRUE(engine.getBook(brk)->halted());
+    ASSERT_FALSE(engine.getBook(xyz)->halted());
+}
+
+TEST(instrument_halt_bps_parses) {
+    using Kind = MessageParser::LineResult::Kind;
+    auto r = MessageParser::parseInstrumentLine("ES,0.25,1,halt_bps=700");
+    ASSERT_TRUE(r.kind == Kind::EVENT);
+    ASSERT_EQ(r.instrument.rules.halt_bps, 700u);
+    ASSERT_TRUE(MessageParser::parseInstrumentLine("ES,0.25,1,halt_bps=100001").kind == Kind::INVALID);
+    ASSERT_TRUE(MessageParser::parseInstrumentLine("ES,0.25,1,halt_bps=-1").kind == Kind::INVALID);
 }
