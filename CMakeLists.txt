@@ -87,6 +87,8 @@ add_library(lob_core STATIC
     src/Crc32c.cpp
     src/Journal.cpp
     src/Snapshot.cpp
+    src/Sha256.cpp
+    src/net/Auth.cpp   # portable part of the network layer: users and logon checks
 )
 add_library(lob::core ALIAS lob_core)
 target_include_directories(lob_core PUBLIC
@@ -143,6 +145,7 @@ if(LOB_BUILD_TESTS)
         tests/test_pipeline.cpp
         tests/test_journal.cpp
         tests/test_fuzz.cpp
+        tests/test_auth.cpp
     )
     if(LOB_HAS_NET)
         target_sources(lob_tests PRIVATE tests/test_gateway.cpp)

@@ -1,6 +1,7 @@
 // Network gateway integration tests over loopback TCP + UDP (POSIX only).
 
 #include "helpers.h"
+#include "lob/Sha256.h"
 #include "lob/net/Client.h"
 #include "lob/net/Gateway.h"
 
@@ -41,7 +42,9 @@ public:
     OrderEntryClient connect(OwnerId owner = 0) {
         OrderEntryClient c("127.0.0.1", gw->port());
         if (owner != 0) {
-            c.send(Logon{owner});
+            Logon logon;
+            logon.owner = owner;
+            c.send(logon);
             Report r;
             if (!c.receive(r, kTimeoutMs) || !std::holds_alternative<LogonAck>(r))
                 throw std::runtime_error("no logon ack");
@@ -428,5 +431,188 @@ TEST(gateway_journal_recovery_after_crash_cancels_orphaned_orders) {
     h.stop();
     ASSERT_EQ(h.gw->stats().recovered_events, 4u);
     ASSERT_EQ(h.gw->stats().recovered_cancels, 3u);   // 30 left of #1, all of #2, b's bid
+    fs::remove_all(dir);
+}
+
+// ─── Authentication and admin ─────────────────────────────────────────────────
+
+namespace {
+
+// Two traders of one firm (participant 101) and an admin.
+struct UsersFile {
+    fs::path path = fs::temp_directory_path() / "lob_gateway_users.csv";
+    UsersFile() {
+        std::ofstream out(path);
+        out << "# username,token_sha256,participant_id,role\n"
+            << "alice," << Sha256::toHex(Sha256::hash("alice-token")) << ",101,trader\n"
+            << "bob," << Sha256::toHex(Sha256::hash("bob-token")) << ",101,trader\n"
+            << "ops," << Sha256::toHex(Sha256::hash("ops-token")) << ",1,admin\n";
+    }
+    ~UsersFile() {
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
+};
+
+GatewayConfig withUsers(const UsersFile& f, int logon_timeout_ms = 5000) {
+    GatewayConfig cfg;
+    cfg.users_path       = f.path.string();
+    cfg.logon_timeout_ms = logon_timeout_ms;
+    return cfg;
+}
+
+LogonAck logon(OrderEntryClient& c, std::string_view user, std::string_view token) {
+    c.send(Logon::credentials(user, token));
+    return expect<LogonAck>(c);
+}
+
+LogonRejectReason refused(OrderEntryClient& c) {
+    const auto r = expect<LogonRejected>(c).reason;
+    if (!c.waitClosed(kTimeoutMs)) throw std::runtime_error("session was not dropped");
+    return r;
+}
+
+}  // namespace
+
+TEST(gateway_auth_requires_logon_before_anything_else) {
+    UsersFile users;
+    Harness   h(withUsers(users));
+    auto      c = h.connect();
+    c.send(limit(1, Side::BUY, 10000, 10));
+    ASSERT_TRUE(refused(c) == LogonRejectReason::NOT_LOGGED_IN);
+    auto d = h.connect();
+    d.send(Cancel{1});
+    ASSERT_TRUE(refused(d) == LogonRejectReason::NOT_LOGGED_IN);
+    h.stop();
+    ASSERT_EQ(h.gw->engine().bookCount(), 0u);   // nothing reached the engine
+    ASSERT_EQ(h.gw->stats().logon_rejects, 2u);
+    ASSERT_EQ(h.gw->stats().sessions_closed, 2u);
+}
+
+TEST(gateway_auth_rejects_bad_credentials_and_drops_the_session) {
+    UsersFile users;
+    Harness   h(withUsers(users));
+    const std::pair<const char*, const char*> attempts[] = {
+        {"alice", "wrong-token"}, {"alice", "bob-token"}, {"mallory", "alice-token"}, {"alice", ""}, {"", ""}};
+    for (const auto& [user, token] : attempts) {
+        auto c = h.connect();
+        c.send(Logon::credentials(user, token));
+        ASSERT_TRUE(refused(c) == LogonRejectReason::BAD_CREDENTIALS);
+    }
+    h.stop();
+    ASSERT_EQ(h.gw->stats().logon_rejects, 5u);
+    ASSERT_EQ(h.gw->stats().logons, 0u);
+}
+
+TEST(gateway_auth_takes_the_participant_id_from_the_users_file) {
+    UsersFile users;
+    Harness   h(withUsers(users));
+    auto      alice = h.connect();
+    Logon     claim = Logon::credentials("alice", "alice-token");
+    claim.owner     = 1;   // tries to pass as the admin's participant: ignored
+    alice.send(claim);
+    ASSERT_EQ(expect<LogonAck>(alice).owner, 101u);
+    // bob is in the same firm, so self-trade prevention spans both sessions.
+    auto bob = h.connect();
+    ASSERT_EQ(logon(bob, "bob", "bob-token").owner, 101u);
+    alice.send(limit(1, Side::SELL, 10000, 10));
+    expect<Accepted>(alice);
+    NewOrder b = limit(1, Side::BUY, 10000, 10);
+    b.stp      = StpMode::CANCEL_RESTING;
+    bob.send(b);
+    expect<Accepted>(bob);
+    ASSERT_TRUE(expect<Cancelled>(alice).reason == CancelReason::SELF_TRADE);
+    ASSERT_TRUE(quiet(bob));   // no trade: bob's order rests
+}
+
+TEST(gateway_auth_refuses_a_second_logon) {
+    UsersFile users;
+    Harness   h(withUsers(users));
+    auto      c = h.connect();
+    logon(c, "alice", "alice-token");
+    c.send(Logon::credentials("ops", "ops-token"));   // cannot switch user (or role)
+    ASSERT_TRUE(refused(c) == LogonRejectReason::ALREADY_LOGGED_IN);
+}
+
+TEST(gateway_auth_drops_sessions_that_never_log_on) {
+    UsersFile users;
+    Harness   h(withUsers(users, 200));
+    auto      idle = h.connect();
+    auto      busy = h.connect();
+    logon(busy, "alice", "alice-token");
+    ASSERT_TRUE(refused(idle) == LogonRejectReason::TIMEOUT);
+    busy.send(limit(1, Side::BUY, 9900, 1));   // the logged-on session is unaffected
+    expect<Accepted>(busy);
+}
+
+TEST(gateway_admin_halts_and_resumes_a_symbol) {
+    UsersFile users;
+    Harness   h(withUsers(users));
+    auto      trader = h.connect();
+    auto      admin  = h.connect();
+    logon(trader, "alice", "alice-token");
+    logon(admin, "ops", "ops-token");
+    trader.send(limit(1, Side::BUY, 9900, 10));
+    expect<Accepted>(trader);
+
+    trader.send(Admin{Symbol("AAPL"), AdminAction::HALT});
+    const auto no = expect<AdminAck>(trader);
+    ASSERT_TRUE(no.reason == RejectReason::NOT_AUTHORIZED);
+    ASSERT_TRUE(no.status == TradingStatus::TRADING);
+
+    admin.send(Admin{Symbol("AAPL"), AdminAction::HALT});
+    const auto yes = expect<AdminAck>(admin);
+    ASSERT_TRUE(yes.reason == RejectReason::NONE);
+    ASSERT_TRUE(yes.status == TradingStatus::HALTED);
+    const auto st = h.nextMd<MdStatus>();
+    ASSERT_TRUE(st.status == TradingStatus::HALTED);
+    ASSERT_TRUE(st.reason == HaltReason::ADMIN);
+    ASSERT_EQ(st.symbol, Symbol("AAPL"));
+
+    trader.send(limit(2, Side::SELL, 9900, 5));
+    ASSERT_TRUE(expect<Rejected>(trader).reason == RejectReason::MARKET_HALTED);
+    trader.send(Cancel{1});
+    ASSERT_EQ(expect<Cancelled>(trader).qty, 10u);
+
+    admin.send(Admin{Symbol("AAPL"), AdminAction::RESUME});
+    ASSERT_TRUE(expect<AdminAck>(admin).status == TradingStatus::TRADING);
+    ASSERT_TRUE(h.nextMd<MdStatus>().status == TradingStatus::TRADING);
+    trader.send(limit(3, Side::SELL, 9900, 5));
+    expect<Accepted>(trader);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().admin_requests, 3u);
+    ASSERT_EQ(h.gw->stats().status_changes, 2u);
+}
+
+TEST(gateway_admin_needs_an_authenticated_admin) {
+    Harness h;   // no users file: development mode, nobody is an admin
+    auto    c = h.connect(7);
+    c.send(Admin{Symbol("AAPL"), AdminAction::HALT});
+    ASSERT_TRUE(expect<AdminAck>(c).reason == RejectReason::NOT_AUTHORIZED);
+    c.send(limit(1, Side::BUY, 9900, 1));
+    expect<Accepted>(c);
+}
+
+TEST(gateway_admin_halt_is_journaled_and_survives_a_restart) {
+    UsersFile      users;
+    const fs::path dir = fs::temp_directory_path() / "lob_gateway_admin_journal";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    GatewayConfig cfg = withUsers(users);
+    cfg.journal_path  = (dir / "gw.journal").string();
+    {
+        Harness h(cfg);
+        auto    admin = h.connect();
+        logon(admin, "ops", "ops-token");
+        admin.send(Admin{Symbol("AAPL"), AdminAction::HALT});
+        ASSERT_TRUE(expect<AdminAck>(admin).status == TradingStatus::HALTED);
+    }
+    Harness h(cfg);
+    ASSERT_TRUE(h.gw->engine().getBook(Symbol("AAPL"))->halted());
+    auto trader = h.connect();
+    logon(trader, "alice", "alice-token");
+    trader.send(limit(1, Side::BUY, 9900, 1));
+    ASSERT_TRUE(expect<Rejected>(trader).reason == RejectReason::MARKET_HALTED);
+    h.stop();
     fs::remove_all(dir);
 }

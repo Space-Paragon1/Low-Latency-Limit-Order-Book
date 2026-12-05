@@ -2,6 +2,7 @@
 
 #include "lob/MessageParser.h"
 #include "lob/Snapshot.h"
+#include "lob/net/Auth.h"
 #include "lob/net/Protocol.h"
 #include "lob/net/Socket.h"
 
@@ -33,6 +34,9 @@ struct Gateway::Impl {
     struct Session {
         std::uint32_t                                id{0};
         OwnerId                                      owner{0};
+        Role                                         role{Role::TRADER};
+        bool                                         logged_on{false};
+        std::chrono::steady_clock::time_point        opened;
         Fd                                           fd;
         std::vector<unsigned char>                   in;
         std::vector<unsigned char>                   out;
@@ -56,6 +60,7 @@ struct Gateway::Impl {
     Fd             md_socket;
     sockaddr_in    md_dest{};
     std::unique_ptr<JournalWriter> journal;
+    std::unique_ptr<UserDirectory> users;   // null: no authentication (development mode)
 
     std::unordered_map<std::uint32_t, std::unique_ptr<Session>> sessions;
     std::unordered_map<OrderId, OrderRef>                        orders;
@@ -73,6 +78,7 @@ struct Gateway::Impl {
         listener = listenTcp(config.bind_address, config.port, bound_port);
         if (config.md_port != 0) md_socket = udpSender(config.md_address, config.md_port, config.md_ttl, md_dest);
         md_buf.reserve(kMaxDatagramSize);
+        if (!config.users_path.empty()) users = std::make_unique<UserDirectory>(UserDirectory::load(config.users_path));
         if (!config.instruments_path.empty()) loadInstruments();   // before replay: same rules
         if (!config.journal_path.empty()) recoverJournal();
     }
@@ -300,9 +306,47 @@ struct Gateway::Impl {
 
     // ── Message handlers ────────────────────────────────────────────────────
 
+    // Refuses the logon (or the unauthenticated request) and drops the session.
+    void refuseLogon(Session& s, LogonRejectReason why) {
+        send(s, LogonRejected{why});
+        s.closing = true;
+        ++stats.logon_rejects;
+    }
+
     void onLogon(Session& s, const Logon& m) {
-        if (!s.ordered && m.owner != 0) s.owner = m.owner;   // only before the first order
+        if (!users) {   // development mode: credentials ignored, the client may pick its owner id
+            if (!s.ordered && m.owner != 0) s.owner = m.owner;   // only before the first order
+            s.logged_on = true;
+            ++stats.logons;
+            send(s, LogonAck{s.id, s.owner});
+            return;
+        }
+        if (s.logged_on) return refuseLogon(s, LogonRejectReason::ALREADY_LOGGED_IN);
+        const User* u = users->authenticate(m.user.view(), m.token.view());
+        if (u == nullptr) return refuseLogon(s, LogonRejectReason::BAD_CREDENTIALS);
+        s.logged_on = true;
+        s.owner     = u->participant;   // from the users file, never from the client
+        s.role      = u->role;
+        ++stats.logons;
         send(s, LogonAck{s.id, s.owner});
+    }
+
+    [[nodiscard]] TradingStatus statusOf(const Symbol& sym) const noexcept {
+        const OrderBook* book = engine.getBook(sym);
+        return book != nullptr ? book->status() : TradingStatus::TRADING;
+    }
+
+    void onAdmin(Session& s, const Admin& m) {
+        ++stats.admin_requests;
+        if (s.role != Role::ADMIN) {
+            send(s, AdminAck{m.symbol, m.action, RejectReason::NOT_AUTHORIZED, statusOf(m.symbol)});
+            return;
+        }
+        const Timestamp   now = wallClockNs();
+        const MatchResult r   = apply(m.action == AdminAction::HALT ? OrderEvent::halt(now, m.symbol)
+                                                                     : OrderEvent::resume(now, m.symbol));
+        send(s, AdminAck{m.symbol, m.action, r.accepted() ? RejectReason::NONE : r.reject_reason,
+                         statusOf(m.symbol)});
     }
 
     void onNewOrder(Session& s, const NewOrder& m) {
@@ -396,11 +440,16 @@ struct Gateway::Impl {
             if (f == Frame::OK) {
                 const unsigned char* p = s.in.data() + off;
                 ++stats.messages_in;
+                if (users && !s.logged_on && type != MsgType::LOGON) {
+                    refuseLogon(s, LogonRejectReason::NOT_LOGGED_IN);
+                    break;
+                }
                 switch (type) {
                     case MsgType::LOGON:     ok = dispatch<Logon>(s, p, size, &Impl::onLogon); break;
                     case MsgType::NEW_ORDER: ok = dispatch<NewOrder>(s, p, size, &Impl::onNewOrder); break;
                     case MsgType::CANCEL:    ok = dispatch<Cancel>(s, p, size, &Impl::onCancel); break;
                     case MsgType::REPLACE:   ok = dispatch<Replace>(s, p, size, &Impl::onReplace); break;
+                    case MsgType::ADMIN:     ok = dispatch<Admin>(s, p, size, &Impl::onAdmin); break;
                     default:                 ok = false; break;   // server-to-client type
                 }
             }
@@ -437,6 +486,7 @@ struct Gateway::Impl {
     }
 
     void closeSession(Session& s) {
+        if (s.out_sent < s.out.size()) flushSession(s);   // best effort: e.g. a LogonRejected
         // Cancel-on-disconnect.
         std::vector<OrderId> ids;
         ids.reserve(s.live.size());
@@ -465,11 +515,20 @@ struct Gateway::Impl {
             const int one = 1;
             ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-            s->id    = next_session++;
-            s->owner = s->id;
+            s->id     = next_session++;
+            s->owner  = s->id;
+            s->opened = std::chrono::steady_clock::now();
             ++stats.sessions_accepted;
             sessions.emplace(s->id, std::move(s));
         }
+    }
+
+    void dropLogonTimeouts() {
+        if (!users || config.logon_timeout_ms <= 0) return;
+        const auto deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(config.logon_timeout_ms);
+        for (auto& [id, s] : sessions)
+            if (!s->logged_on && !s->closing && s->opened < deadline)
+                refuseLogon(*s, LogonRejectReason::TIMEOUT);
     }
 
     void pollOnce(int timeout_ms) {
@@ -493,6 +552,7 @@ struct Gateway::Impl {
             if (pfds[0].revents & POLLIN) acceptAll();
         }
         expireDue();
+        dropLogonTimeouts();
         for (auto it = sessions.begin(); it != sessions.end();) {
             if (it->second->closing) {
                 closeSession(*it->second);

@@ -52,6 +52,8 @@ bool OrderEntryClient::receive(Report& out, int timeout_ms) {
             bool ok = false;
             switch (type) {
                 case MsgType::LOGON_ACK:       ok = decodeInto<LogonAck>(in_.data(), size, out); break;
+                case MsgType::LOGON_REJECTED:  ok = decodeInto<LogonRejected>(in_.data(), size, out); break;
+                case MsgType::ADMIN_ACK:       ok = decodeInto<AdminAck>(in_.data(), size, out); break;
                 case MsgType::ACCEPTED:        ok = decodeInto<Accepted>(in_.data(), size, out); break;
                 case MsgType::REJECTED:        ok = decodeInto<Rejected>(in_.data(), size, out); break;
                 case MsgType::EXECUTED:        ok = decodeInto<Executed>(in_.data(), size, out); break;

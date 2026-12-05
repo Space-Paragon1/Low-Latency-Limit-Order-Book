@@ -12,7 +12,8 @@
 namespace lob::net {
 
 // One decoded gateway → client message.
-using Report = std::variant<LogonAck, Accepted, Rejected, Executed, Cancelled, Replaced, CancelRejected>;
+using Report = std::variant<LogonAck, LogonRejected, Accepted, Rejected, Executed, Cancelled, Replaced,
+                            CancelRejected, AdminAck>;
 
 // Blocking order-entry client (tests, tools, the RTT benchmark).
 class OrderEntryClient {
@@ -23,6 +24,7 @@ public:
     void send(const NewOrder& m) { write(m); }
     void send(const Cancel& m) { write(m); }
     void send(const Replace& m) { write(m); }
+    void send(const Admin& m) { write(m); }
     // Raw bytes, for protocol-error tests.
     void sendRaw(const unsigned char* data, std::size_t size);
 

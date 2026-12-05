@@ -48,7 +48,7 @@ it is covered by tests in CI.
 
 ## Milestone 4 — Gateway hardening
 
-- [ ] **Authentication.** Users file with SHA-256 hashed tokens. Logon is required when the file is configured. The participant id comes from the server, not the client (no impersonation). Admin role for halt/resume. *Done when:* unauthenticated or bad-token sessions are rejected and dropped, in tests.
+- [x] **Authentication.** Users file with SHA-256 hashed tokens. Logon is required when the file is configured. The participant id comes from the server, not the client (no impersonation). Admin role for halt/resume. *Done when:* unauthenticated or bad-token sessions are rejected and dropped, in tests.
 - [ ] **Rate limiting.** Per-session token bucket. Over-limit orders are rejected (`RATE_LIMITED`); sustained abuse drops the session.
 - [ ] **Pre-trade risk checks.** Per-user max order quantity, max order notional and max open orders.
 - [ ] **Protocol fuzzing.** Randomized malformed-stream test in the unit suite plus a libFuzzer target for the decoder, run in CI.

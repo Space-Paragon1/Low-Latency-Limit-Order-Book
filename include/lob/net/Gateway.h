@@ -19,6 +19,8 @@ struct GatewayConfig {
     std::size_t    expected_orders_per_book{1 << 16};
     std::string    journal_path;             // write-ahead journal; empty = none
     std::string    instruments_path;         // reference data; when set only these symbols trade
+    std::string    users_path;               // users file (see Auth.h); when set, logon is required
+    int            logon_timeout_ms{5000};   // with a users file: drop sessions not logged on by then
     JournalOptions journal_options{1 << 20, 1, 0};   // default: hand each record to the OS
     std::size_t    max_write_buffer{16 << 20};       // per session; slower clients are dropped
     bool           busy_poll{false};         // spin on poll(0) instead of sleeping in poll
@@ -30,6 +32,9 @@ struct GatewayStats {
     std::uint64_t messages_in{0};
     std::uint64_t messages_out{0};
     std::uint64_t protocol_errors{0};
+    std::uint64_t logons{0};             // successful logons
+    std::uint64_t logon_rejects{0};      // bad credentials, no logon, second logon, timeout
+    std::uint64_t admin_requests{0};     // halt / resume requests (including refused ones)
     std::uint64_t trades{0};
     std::uint64_t expired{0};            // GTD orders expired
     std::uint64_t status_changes{0};     // halts and resumes published
@@ -45,10 +50,16 @@ struct GatewayStats {
 // session and owns the MatchingEngine, so there are no locks anywhere (the
 // same single-writer design as the engine itself).  Per message:
 //
-//   decode → validate against the session's live orders → assign an exchange
-//   order id and the session's owner id (for self-trade prevention) → append
-//   to the journal (write-ahead) → match → route execution reports to every
-//   affected session → publish trades/TOB as one UDP datagram.
+//   decode → check the session is logged on → validate against the
+//   session's live orders → assign an exchange order id and the session's
+//   owner id (for self-trade prevention) → append to the journal
+//   (write-ahead) → match → route execution reports to every affected
+//   session → publish trades/TOB/status as one UDP datagram.
+//
+// With a users file every session must log on first; the owner id and role
+// come from the file (see Auth.h and Protocol.h).  Admin users may halt and
+// resume symbols; those events are journaled like orders, so a halt survives
+// a restart.
 //
 // Sessions own their orders: cl_ord_ids are scoped to the session, and a
 // session's resting orders are cancelled when it disconnects.  With a journal

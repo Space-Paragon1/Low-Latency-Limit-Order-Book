@@ -8,10 +8,19 @@
 //   u16 length (whole message, header included) | u8 type | u8 reserved (0)
 //
 // Order entry, client → gateway            gateway → client
-//   'L' Logon        (optional, first)       'l' LogonAck
+//   'L' Logon                                'l' LogonAck   'j' LogonRejected
 //   'N' NewOrder                             'A' Accepted   'J' Rejected
 //   'X' Cancel                               'E' Executed   'C' Cancelled
 //   'R' Replace                              'U' Replaced   'K' CancelRejected
+//   'H' Admin (halt / resume)                'h' AdminAck
+//
+// Logon: when the gateway has a users file, a session must log on with a
+// username and token before anything else.  Any other first message, bad
+// credentials, a second logon, or no logon within the timeout get
+// LogonRejected and the connection is closed.  The participant (owner) id
+// comes from the users file, never from the client.  Without a users file
+// logon is optional and may choose the owner id (development mode).  Admin
+// requests need a logged-on user with the admin role.
 //
 // Per order the gateway sends Accepted (or Rejected), then one Executed per
 // fill, then Cancelled if the remainder did not rest (IOC/FOK/market, or
@@ -32,9 +41,12 @@
 #include "lob/Types.h"
 #include "lob/detail/Endian.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 namespace lob::net {
@@ -49,7 +61,10 @@ enum class MsgType : std::uint8_t {
     NEW_ORDER       = 'N',
     CANCEL          = 'X',
     REPLACE         = 'R',
+    ADMIN           = 'H',
     LOGON_ACK       = 'l',
+    LOGON_REJECTED  = 'j',
+    ADMIN_ACK       = 'h',
     ACCEPTED        = 'A',
     REJECTED        = 'J',
     EXECUTED        = 'E',
@@ -70,14 +85,63 @@ enum class CancelReason : std::uint8_t {
     DISCONNECT = 'D',   // cancel-on-disconnect (also gateway restart)
     EXPIRED    = 'E',   // GTD expiry reached
 };
+enum class LogonRejectReason : std::uint8_t {
+    BAD_CREDENTIALS   = 'C',   // unknown user or wrong token (deliberately not told apart)
+    NOT_LOGGED_IN     = 'N',   // another message before a successful logon
+    ALREADY_LOGGED_IN = 'A',   // a second logon on the session
+    TIMEOUT           = 'T',   // no logon within the gateway's logon timeout
+};
+enum class AdminAction : std::uint8_t { HALT = 'H', RESUME = 'R' };
+
+// Fixed-capacity text field, zero-padded on the wire: printable ASCII other
+// than space (0x21-0x7e), at most N characters.  Used for logon credentials.
+template <std::size_t N>
+class FixedText {
+public:
+    static constexpr std::size_t kMaxLength = N;
+
+    constexpr FixedText() noexcept = default;
+    // Throws std::invalid_argument if `s` is too long or not printable.
+    explicit FixedText(std::string_view s) {
+        if (!tryParse(s, *this)) throw std::invalid_argument("lob::net::FixedText: too long or not printable");
+    }
+
+    [[nodiscard]] static bool tryParse(std::string_view s, FixedText& out) noexcept {
+        if (s.size() > N) return false;
+        for (const char c : s)
+            if (c < 0x21 || c > 0x7e) return false;
+        out = FixedText{};
+        if (!s.empty()) std::memcpy(out.chars_.data(), s.data(), s.size());
+        out.size_ = s.size();
+        return true;
+    }
+
+    [[nodiscard]] std::string_view view() const noexcept { return {chars_.data(), size_}; }
+    [[nodiscard]] bool             empty() const noexcept { return size_ == 0; }
+
+    friend bool operator==(const FixedText& a, const FixedText& b) noexcept { return a.view() == b.view(); }
+    friend bool operator!=(const FixedText& a, const FixedText& b) noexcept { return !(a == b); }
+
+private:
+    std::array<char, N> chars_{};
+    std::size_t         size_{0};
+};
 
 // ── Client → gateway ──────────────────────────────────────────────────────────
 
 struct Logon {
     static constexpr MsgType     kType = MsgType::LOGON;
-    static constexpr std::size_t kSize = kHeaderSize + 4;
-    OwnerId owner{0};   // participant id for self-trade prevention (0 = use the session id)
-    template <class S, class F> static void fields(S& s, F&& f) { f(s.owner); }
+    static constexpr std::size_t kSize = kHeaderSize + 16 + 32 + 4;
+    FixedText<16> user;      // checked against the users file, if the gateway has one
+    FixedText<32> token;
+    OwnerId       owner{0};  // without a users file only: participant id for self-trade
+                             // prevention (0 = the session id); ignored otherwise
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.user); f(s.token); f(s.owner); }
+
+    // Throws std::invalid_argument if either is too long or not printable.
+    static Logon credentials(std::string_view user, std::string_view token) {
+        return Logon{FixedText<16>(user), FixedText<32>(token), 0};
+    }
 };
 
 struct NewOrder {
@@ -106,6 +170,14 @@ struct Cancel {
     template <class S, class F> static void fields(S& s, F&& f) { f(s.cl_ord_id); }
 };
 
+struct Admin {
+    static constexpr MsgType     kType = MsgType::ADMIN;
+    static constexpr std::size_t kSize = kHeaderSize + 16 + 1;
+    Symbol      symbol;
+    AdminAction action{AdminAction::HALT};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.symbol); f(s.action); }
+};
+
 struct Replace {
     static constexpr MsgType     kType = MsgType::REPLACE;
     static constexpr std::size_t kSize = kHeaderSize + 32;
@@ -126,6 +198,28 @@ struct LogonAck {
     std::uint32_t session_id{0};
     OwnerId       owner{0};
     template <class S, class F> static void fields(S& s, F&& f) { f(s.session_id); f(s.owner); }
+};
+
+struct LogonRejected {
+    static constexpr MsgType     kType = MsgType::LOGON_REJECTED;
+    static constexpr std::size_t kSize = kHeaderSize + 1;
+    LogonRejectReason reason{LogonRejectReason::BAD_CREDENTIALS};
+    template <class S, class F> static void fields(S& s, F&& f) { f(s.reason); }
+};
+
+// Reply to Admin.  reason NONE: done, and `status` is the symbol's status
+// now (unchanged if it already was).  NOT_AUTHORIZED: the user is not an
+// admin.  UNKNOWN_SYMBOL: not a configured instrument.
+struct AdminAck {
+    static constexpr MsgType     kType = MsgType::ADMIN_ACK;
+    static constexpr std::size_t kSize = kHeaderSize + 16 + 3;
+    Symbol        symbol;
+    AdminAction   action{AdminAction::HALT};
+    RejectReason  reason{RejectReason::NONE};
+    TradingStatus status{TradingStatus::TRADING};
+    template <class S, class F> static void fields(S& s, F&& f) {
+        f(s.symbol); f(s.action); f(s.reason); f(s.status);
+    }
 };
 
 struct Accepted {
@@ -245,21 +339,31 @@ constexpr bool valid(RejectReason v) noexcept { return static_cast<std::size_t>(
 constexpr bool valid(Liquidity v) noexcept { return v == Liquidity::ADDED || v == Liquidity::REMOVED; }
 constexpr bool valid(TradingStatus v) noexcept { return v <= TradingStatus::HALTED; }
 constexpr bool valid(HaltReason v) noexcept { return v <= HaltReason::CIRCUIT_BREAKER; }
+constexpr bool valid(LogonRejectReason v) noexcept {
+    return v == LogonRejectReason::BAD_CREDENTIALS || v == LogonRejectReason::NOT_LOGGED_IN ||
+           v == LogonRejectReason::ALREADY_LOGGED_IN || v == LogonRejectReason::TIMEOUT;
+}
+constexpr bool valid(AdminAction v) noexcept { return v == AdminAction::HALT || v == AdminAction::RESUME; }
 constexpr bool valid(CancelReason v) noexcept {
     return v == CancelReason::USER || v == CancelReason::NOT_RESTED ||
            v == CancelReason::SELF_TRADE || v == CancelReason::DISCONNECT ||
            v == CancelReason::EXPIRED;
 }
 
+// Zero-padded text fields: Symbol and FixedText<N>.
+template <class T> struct IsText : std::false_type {};
+template <> struct IsText<Symbol> : std::true_type {};
+template <std::size_t N> struct IsText<FixedText<N>> : std::true_type {};
+
 struct Writer {
     unsigned char* p;
     template <class T>
     void operator()(const T& v) noexcept {
-        if constexpr (std::is_same_v<T, Symbol>) {
-            std::memset(p, 0, Symbol::kMaxLength);
+        if constexpr (IsText<T>::value) {
+            std::memset(p, 0, T::kMaxLength);
             const auto s = v.view();
             if (!s.empty()) std::memcpy(p, s.data(), s.size());
-            p += Symbol::kMaxLength;
+            p += T::kMaxLength;
         } else if constexpr (std::is_enum_v<T>) {
             *p++ = static_cast<unsigned char>(v);
         } else {
@@ -274,12 +378,13 @@ struct Reader {
     bool                 ok{true};
     template <class T>
     void operator()(T& v) noexcept {
-        if constexpr (std::is_same_v<T, Symbol>) {
+        if constexpr (IsText<T>::value) {
+            // Canonical form only: the text, then zeros to the end.
             std::size_t n = 0;
-            while (n < Symbol::kMaxLength && p[n] != 0) ++n;
-            for (std::size_t i = n; i < Symbol::kMaxLength; ++i) ok = ok && p[i] == 0;
-            ok = ok && Symbol::tryParse(std::string_view(reinterpret_cast<const char*>(p), n), v);
-            p += Symbol::kMaxLength;
+            while (n < T::kMaxLength && p[n] != 0) ++n;
+            for (std::size_t i = n; i < T::kMaxLength; ++i) ok = ok && p[i] == 0;
+            ok = ok && T::tryParse(std::string_view(reinterpret_cast<const char*>(p), n), v);
+            p += T::kMaxLength;
         } else if constexpr (std::is_enum_v<T>) {
             v  = static_cast<T>(*p++);
             ok = ok && valid(v);
@@ -322,7 +427,10 @@ constexpr std::size_t messageSize(MsgType t) noexcept {
         case MsgType::NEW_ORDER:       return NewOrder::kSize;
         case MsgType::CANCEL:          return Cancel::kSize;
         case MsgType::REPLACE:         return Replace::kSize;
+        case MsgType::ADMIN:           return Admin::kSize;
         case MsgType::LOGON_ACK:       return LogonAck::kSize;
+        case MsgType::LOGON_REJECTED:  return LogonRejected::kSize;
+        case MsgType::ADMIN_ACK:       return AdminAck::kSize;
         case MsgType::ACCEPTED:        return Accepted::kSize;
         case MsgType::REJECTED:        return Rejected::kSize;
         case MsgType::EXECUTED:        return Executed::kSize;

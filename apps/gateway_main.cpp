@@ -1,7 +1,9 @@
 // lob_gateway — order-entry gateway + UDP market data publisher.
 //
 //   lob_gateway [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]
-//               [--journal PATH] [--instruments PATH] [--busy-poll]
+//               [--journal PATH] [--instruments PATH] [--users PATH]
+//               [--logon-timeout MS] [--busy-poll]
+//   lob_gateway --hash-token < token.txt
 //
 //   --md 239.1.1.1:30001   publish market data to a multicast group
 //   --md 127.0.0.1:30001   ... or to a unicast address
@@ -9,16 +11,26 @@
 //                          cancelled) at start-up
 //   --instruments PATH     reference data (tick/lot size, ...); only listed
 //                          symbols trade
+//   --users PATH           users file (see include/lob/net/Auth.h); sessions
+//                          must log on, and owner ids and roles come from it
+//   --logon-timeout MS     with --users: drop sessions not logged on by then
+//                          (default 5000)
+//   --hash-token           read a token from stdin and print the SHA-256 the
+//                          users file expects (stdin keeps it out of shell
+//                          history and the process list)
 //
 // Stops cleanly on SIGINT/SIGTERM.
 
+#include "lob/Sha256.h"
 #include "lob/net/Gateway.h"
+#include "lob/net/Protocol.h"
 
 #include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iostream>
 #include <string>
 #include <string_view>
 
@@ -50,6 +62,10 @@ bool parseArgs(int argc, char** argv, lob::net::GatewayConfig& c) {
             c.journal_path = v;
         } else if (a == "--instruments" && (v = next())) {
             c.instruments_path = v;
+        } else if (a == "--users" && (v = next())) {
+            c.users_path = v;
+        } else if (a == "--logon-timeout" && (v = next())) {
+            c.logon_timeout_ms = std::atoi(v);
         } else {
             return false;
         }
@@ -57,16 +73,32 @@ bool parseArgs(int argc, char** argv, lob::net::GatewayConfig& c) {
     return true;
 }
 
+// Reads one token line from stdin and prints its SHA-256 for the users file.
+int hashToken() {
+    std::string token;
+    std::getline(std::cin, token);
+    while (!token.empty() && (token.back() == '\r' || token.back() == '\n')) token.pop_back();
+    lob::net::FixedText<32> checked;
+    if (token.empty() || !lob::net::FixedText<32>::tryParse(token, checked)) {
+        std::fprintf(stderr, "lob_gateway: a token is 1-32 printable ASCII characters without spaces\n");
+        return 1;
+    }
+    std::printf("%s\n", lob::Sha256::toHex(lob::Sha256::hash(token)).c_str());
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--hash-token") return hashToken();
     lob::net::GatewayConfig cfg;
     cfg.port = 9000;
     if (!parseArgs(argc, argv, cfg)) {
         std::fprintf(stderr,
                      "usage: %s [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]"
-                     " [--journal PATH] [--instruments PATH] [--busy-poll]\n",
-                     argv[0]);
+                     " [--journal PATH] [--instruments PATH] [--users PATH] [--logon-timeout MS]"
+                     " [--busy-poll]\n       %s --hash-token < token.txt\n",
+                     argv[0], argv[0]);
         return 1;
     }
     std::signal(SIGINT, onSignal);
@@ -80,6 +112,7 @@ int main(int argc, char** argv) {
             std::printf(", journal %s (recovered %llu events, cancelled %llu orders)",
                         cfg.journal_path.c_str(), static_cast<unsigned long long>(st.recovered_events),
                         static_cast<unsigned long long>(st.recovered_cancels));
+        if (!cfg.users_path.empty()) std::printf(", logon required (users %s)", cfg.users_path.c_str());
         std::printf("\n");
         std::fflush(stdout);
         gw.run(g_stop);
