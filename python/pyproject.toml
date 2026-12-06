@@ -13,3 +13,6 @@ dependencies = []   # standard library only
 
 [tool.setuptools]
 packages = ["lobclient"]
+
+[tool.setuptools.package-data]
+lobclient = ["dashboard.html"]   # served by python -m lobclient.dashboard

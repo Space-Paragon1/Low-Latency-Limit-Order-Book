@@ -168,6 +168,40 @@ jobs:
           docker logs lob | grep -q "shutting down"
           test "$(docker inspect -f '{{.State.ExitCode}}' lob)" = 0
 
+  compose:
+    name: Docker Compose demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start
+        run: docker compose up --build --detach
+
+      # From the outside, as a user would see it: the bots trade every
+      # symbol, the dashboard shows two-sided quotes and no lost market
+      # data, and serves its page and event stream.
+      - name: Check the dashboard
+        run: python3 scripts/check_demo.py http://127.0.0.1:8080 AAPL MSFT NVDA TSLA --timeout 180
+
+      # `docker compose stop` sends SIGTERM: every service shuts down cleanly.
+      - name: Stop
+        run: |
+          docker compose stop
+          docker compose logs gateway | grep "shutting down"
+          for service in gateway dashboard bots; do
+            code=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps --all --quiet $service)")
+            echo "$service exited with $code"
+            test "$code" = 0
+          done
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color --timestamps | tail -n 200
+
+      - name: Remove
+        if: always()
+        run: docker compose down
+
   fuzz:
     name: Linux / Clang / libFuzzer (protocol decoders)
     runs-on: ubuntu-latest

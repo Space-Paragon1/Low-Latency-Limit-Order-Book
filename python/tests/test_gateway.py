@@ -1,16 +1,6 @@
-"""Integration tests: the Python client against a live lob_gateway process.
+"""Integration tests: the Python client against a live lob_gateway process
+(see harness.py for where the binary comes from)."""
 
-The gateway binary comes from $LOB_GATEWAY (ctest sets it), else from
-build/release/lob_gateway; without one the tests are skipped.
-"""
-
-import hashlib
-import os
-import pathlib
-import re
-import signal
-import subprocess
-import tempfile
 import time
 import unittest
 
@@ -24,11 +14,9 @@ from lobclient import (
     LogonError,
     LogonRejected,
     LogonRejectReason,
-    MarketDataReceiver,
     MdStatus,
     MdTob,
     MdTrade,
-    OrderEntryClient,
     Rejected,
     RejectReason,
     Replaced,
@@ -38,69 +26,9 @@ from lobclient import (
     TradingStatus,
     to_ticks,
 )
-from lobclient.protocol import Accepted, Cancel, LogonAck
+from lobclient.protocol import Accepted, Cancel
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-GATEWAY = os.environ.get("LOB_GATEWAY", str(ROOT / "build" / "release" / "lob_gateway"))
-
-# name: (participant id, role, limits)
-USERS = {
-    "alice": (101, "trader", ""),
-    "bob": (102, "trader", ""),
-    "risky": (103, "trader", ",max_qty=100,max_open=2"),
-    "ops": (900, "admin", ""),
-}
-
-
-def token(user):
-    return f"{user}-token"
-
-
-class Gateway:
-    """A lob_gateway process with market data sent to a local receiver."""
-
-    def __init__(self, *args, users=True):
-        if not os.access(GATEWAY, os.X_OK):
-            raise unittest.SkipTest(f"no gateway binary at {GATEWAY}")
-        self.dir = tempfile.TemporaryDirectory()
-        self.md = MarketDataReceiver()
-        cmd = [GATEWAY, "--port", "0", "--md", f"127.0.0.1:{self.md.port}", *args]
-        if users:
-            path = pathlib.Path(self.dir.name) / "users.csv"
-            path.write_text("".join(
-                f"{name},{hashlib.sha256(token(name).encode()).hexdigest()},{pid},{role}{limits}\n"
-                for name, (pid, role, limits) in USERS.items()))
-            cmd += ["--users", str(path)]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        banner = self.proc.stdout.readline()
-        match = re.search(r"listening on [^:\s]+:(\d+)", banner)
-        if not match:
-            self.proc.kill()
-            raise RuntimeError(f"gateway did not start: {banner!r}{self.proc.stdout.read()}")
-        self.port = int(match.group(1))
-
-    def client(self, user=None):
-        c = OrderEntryClient("127.0.0.1", self.port, timeout=5.0)
-        if user is not None:
-            ack = c.logon(user, token(user))
-            assert ack.owner == USERS[user][0]
-        return c
-
-    def md_next(self, cls, symbol, timeout=5.0):
-        """The next market data message of type `cls` for `symbol`."""
-        deadline = time.monotonic() + timeout
-        while True:
-            msg = self.md.next_of(cls, max(deadline - time.monotonic(), 0.01))
-            if msg.symbol == symbol:
-                return msg
-
-    def stop(self):
-        """SIGTERM, which the gateway handles as a clean shutdown."""
-        self.proc.send_signal(signal.SIGTERM)
-        out, _ = self.proc.communicate(timeout=10)
-        self.md.close()
-        self.dir.cleanup()
-        return self.proc.returncode, out
+from .harness import Gateway, token
 
 
 class AuthenticatedGatewayTest(unittest.TestCase):

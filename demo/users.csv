@@ -1,0 +1,9 @@
+# Accounts for the docker compose demo (docker-compose.yml).
+# The tokens are public, demo-only: <user>-token with a demo- prefix,
+# e.g. maker / demo-maker-token.  Never use this file for anything real.
+#
+# user,sha256(token),participant id,role
+maker,e3edcd1dfb44c354ba806f6ba1e2291c651c8e5c9e101de57154723c511b348b,1001,trader
+taker,54a18bbb3feafcb8352ba562dc99d384b4f68a521b947e15e47c477aea9af71b,1002,trader
+trader,9eebd9d15e2d16c98c67d4e51e87947b777850009e24149973ccfb8e83e976e3,1003,trader
+ops,4db91eab0281403a94ae3ed61e1e1baf7528d2dc264eb786f64c43d7697d3177,1900,admin

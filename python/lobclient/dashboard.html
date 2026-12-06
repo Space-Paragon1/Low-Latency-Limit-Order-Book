@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LOB Market Data</title>
+<meta name="description" content="Live top of book, trades and prices from the LOB matching engine's market data feed.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23161b22'/%3E%3Cpath d='M3 11l3-4 3 2 4-5' stroke='%233fb950' stroke-width='1.8' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --border: #e3e6ea; --border-strong: #cfd4da;
+  --text: #1a1f24; --muted: #67707a; --faint: #9aa2ab;
+  --accent: #2563eb; --accent-soft: rgba(37, 99, 235, .12);
+  --bid: #15803d; --bid-soft: rgba(21, 128, 61, .14);
+  --ask: #c62828; --ask-soft: rgba(198, 40, 40, .12);
+  --warn: #b45309; --grid: #eef0f3; --row-hover: #f3f5f8; --selected: rgba(37, 99, 235, .08);
+  --shadow: 0 1px 2px rgba(16, 24, 40, .05);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1117; --panel: #151a21; --border: #262d36; --border-strong: #353d48;
+    --text: #e6e9ed; --muted: #8b949e; --faint: #5e6772;
+    --accent: #58a6ff; --accent-soft: rgba(88, 166, 255, .14);
+    --bid: #3fb950; --bid-soft: rgba(63, 185, 80, .16);
+    --ask: #f85149; --ask-soft: rgba(248, 81, 73, .15);
+    --warn: #d29922; --grid: #1e252e; --row-hover: #1b2129; --selected: rgba(88, 166, 255, .10);
+    --shadow: none;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1117; --panel: #151a21; --border: #262d36; --border-strong: #353d48;
+  --text: #e6e9ed; --muted: #8b949e; --faint: #5e6772;
+  --accent: #58a6ff; --accent-soft: rgba(88, 166, 255, .14);
+  --bid: #3fb950; --bid-soft: rgba(63, 185, 80, .16);
+  --ask: #f85149; --ask-soft: rgba(248, 81, 73, .15);
+  --warn: #d29922; --grid: #1e252e; --row-hover: #1b2129; --selected: rgba(88, 166, 255, .10);
+  --shadow: none;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.num, td, .stat b, .quote { font-variant-numeric: tabular-nums; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+header {
+  display: flex; align-items: center; gap: 24px; flex-wrap: wrap;
+  padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel);
+}
+.brand { display: flex; align-items: baseline; gap: 10px; margin-right: auto; }
+.brand h1 { font-size: 16px; font-weight: 650; margin: 0; letter-spacing: .01em; }
+.brand span { color: var(--muted); font-size: 13px; }
+.stats { display: flex; gap: 22px; flex-wrap: wrap; }
+.stat { display: flex; flex-direction: column; line-height: 1.2; }
+.stat small { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+.stat b { font-size: 15px; font-weight: 600; }
+.stat b.bad { color: var(--ask); }
+.conn {
+  display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--border); font-size: 12px; color: var(--muted); white-space: nowrap;
+}
+.conn .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.conn.live .dot { background: var(--bid); box-shadow: 0 0 0 0 var(--bid-soft); animation: pulse 2s infinite; }
+.conn.down .dot { background: var(--warn); }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--bid-soft); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+button.icon {
+  appearance: none; border: 1px solid var(--border); background: transparent; color: var(--muted);
+  width: 32px; height: 32px; border-radius: 8px; cursor: pointer; display: grid; place-items: center;
+}
+button.icon:hover { color: var(--text); border-color: var(--border-strong); }
+button.icon svg { width: 16px; height: 16px; }
+
+main {
+  display: grid; gap: 16px; padding: 16px 24px 24px;
+  grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
+  grid-template-areas: "chart tape" "book book";
+  max-width: 1600px; margin: 0 auto;
+}
+.panel {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow); min-width: 0; display: flex; flex-direction: column;
+}
+.panel-head {
+  display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+  padding: 12px 16px; border-bottom: 1px solid var(--border);
+}
+.panel-head h2 { font-size: 13px; font-weight: 600; margin: 0; }
+.panel-head .hint { color: var(--faint); font-size: 12px; margin-left: auto; }
+.chart-panel { grid-area: chart; }
+.tape-panel { grid-area: tape; }
+.book-panel { grid-area: book; }
+
+.quote { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.quote b { color: var(--text); font-weight: 600; }
+.chart-wrap { position: relative; height: 360px; }
+canvas { display: block; width: 100%; height: 100%; }
+.empty {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: var(--faint); font-size: 13px; pointer-events: none;
+}
+.tooltip {
+  position: absolute; pointer-events: none; padding: 6px 8px; border-radius: 6px; font-size: 12px;
+  background: var(--panel); border: 1px solid var(--border-strong); box-shadow: 0 4px 12px rgba(0,0,0,.12);
+  white-space: nowrap; display: none;
+}
+
+.scroll { overflow: auto; min-height: 0; }
+.tape-panel .scroll { height: 360px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 6px 12px; text-align: right; white-space: nowrap; }
+th:first-child, td:first-child, th.l, td.l { text-align: left; }
+th:first-child, td:first-child { padding-left: 16px; }
+th:last-child, td:last-child { padding-right: 16px; }
+th {
+  position: sticky; top: 0; background: var(--panel); z-index: 1;
+  color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .05em;
+  border-bottom: 1px solid var(--border);
+}
+tbody tr + tr td { border-top: 1px solid var(--grid); }
+#tape th, #tape td { padding-left: 8px; padding-right: 8px; }
+#tape th:first-child, #tape td:first-child { padding-left: 16px; }
+#tape th:last-child, #tape td:last-child { padding-right: 16px; }
+#symbols tbody tr { cursor: pointer; }
+#symbols tbody tr:hover { background: var(--row-hover); }
+#symbols tbody tr.selected { background: var(--selected); }
+#symbols tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+td.sym { font-weight: 600; }
+td.bid, .bid { color: var(--bid); }
+td.ask, .ask { color: var(--ask); }
+td.dim { color: var(--faint); }
+.up { color: var(--bid); }
+.down { color: var(--ask); }
+.badge {
+  display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  letter-spacing: .03em; background: var(--grid); color: var(--muted);
+}
+.badge.halted { background: var(--ask-soft); color: var(--ask); }
+.flash-up { animation: flash-up .8s ease-out; }
+.flash-down { animation: flash-down .8s ease-out; }
+@keyframes flash-up { from { background: var(--bid-soft); } to { background: transparent; } }
+@keyframes flash-down { from { background: var(--ask-soft); } to { background: transparent; } }
+#tape tbody tr.new { animation: fade-in .6s ease-out; }
+@keyframes fade-in { from { background: var(--accent-soft); } to { background: transparent; } }
+.placeholder td { text-align: center !important; color: var(--faint); padding: 32px 16px; }
+
+footer { color: var(--faint); font-size: 12px; text-align: center; padding: 0 24px 24px; }
+
+@media (max-width: 900px) {
+  header { padding: 12px 16px; gap: 14px; }
+  main { padding: 12px 16px 16px; gap: 12px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "chart" "book" "tape"; }
+  .chart-wrap { height: 260px; }
+  .tape-panel .scroll { height: 300px; }
+  .stats { gap: 16px; }
+  .panel-head .hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .flash-up, .flash-down, #tape tbody tr.new, .conn.live .dot { animation: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><h1>LOB Market Data</h1><span>live from the matching engine</span></div>
+  <div class="stats">
+    <div class="stat"><small>Msgs / s</small><b id="s-rate">–</b></div>
+    <div class="stat"><small>Trades</small><b id="s-trades">–</b></div>
+    <div class="stat"><small>Symbols</small><b id="s-symbols">–</b></div>
+    <div class="stat" title="Market data messages lost in transit (sequence gaps)"><small>Gaps</small><b id="s-gaps">–</b></div>
+  </div>
+  <div class="conn" id="conn"><span class="dot"></span><span id="conn-text">Connecting…</span></div>
+  <button class="icon" id="theme" type="button" aria-label="Switch between light and dark theme" title="Theme">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 2a6 6 0 0 0 0 12z" fill="currentColor"/></svg>
+  </button>
+</header>
+
+<main>
+  <section class="panel chart-panel" aria-label="Price chart">
+    <div class="panel-head">
+      <h2 id="chart-title">Price</h2>
+      <div class="quote" id="quote"></div>
+    </div>
+    <div class="chart-wrap" id="chart-wrap">
+      <canvas id="chart" role="img" aria-label="Trade prices over time for the selected symbol"></canvas>
+      <div class="empty" id="chart-empty">Waiting for trades…</div>
+      <div class="tooltip" id="tooltip"></div>
+    </div>
+  </section>
+
+  <section class="panel tape-panel" aria-label="Trade tape">
+    <div class="panel-head"><h2>Trades</h2><span class="hint">newest first</span></div>
+    <div class="scroll">
+      <table id="tape">
+        <thead><tr><th>Time</th><th class="l">Symbol</th><th class="l">Side</th><th>Qty</th><th>Price</th></tr></thead>
+        <tbody><tr class="placeholder"><td colspan="5">No trades yet</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel book-panel" aria-label="Top of book">
+    <div class="panel-head"><h2>Top of book</h2><span class="hint">select a row to chart it</span></div>
+    <div class="scroll">
+      <table id="symbols">
+        <thead><tr>
+          <th>Symbol</th><th>Bid qty</th><th>Bid</th><th>Ask</th><th>Ask qty</th><th>Spread</th>
+          <th>Last</th><th title="Change since the dashboard's first trade in the symbol">Chg</th>
+          <th>High</th><th>Low</th><th>Volume</th><th>Trades</th><th>Status</th>
+        </tr></thead>
+        <tbody><tr class="placeholder"><td colspan="13">Waiting for market data. Is the gateway's <span class="mono">--md</span> pointed here?</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<footer>Prices in currency units · times from the gateway's clock, shown in your time zone</footer>
+
+<script>
+"use strict";
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const TAPE_ROWS = 50, HISTORY = 600;
+
+  // ── Theme ────────────────────────────────────────────────────────────────
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } },
+  };
+  const savedTheme = store.get("lob-theme");
+  if (savedTheme === "light" || savedTheme === "dark") document.documentElement.dataset.theme = savedTheme;
+  $("theme").addEventListener("click", () => {
+    const dark = getComputedStyle(document.documentElement).colorScheme.includes("dark");
+    const next = dark ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    store.set("lob-theme", next);
+    drawChart();
+  });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => drawChart());
+
+  // ── State ────────────────────────────────────────────────────────────────
+  let tpu = 100;               // ticks per currency unit
+  const rows = new Map();      // symbol -> row from the server
+  const series = new Map();    // symbol -> [[t ms, price ticks], ...]
+  let tape = [];               // newest last
+  let stats = null;
+  let selected = decodeURIComponent(location.hash.slice(1)) || null;
+  const rateSamples = [];      // [time ms, messages]
+
+  const px = (t) => t == null ? "–" : (t / tpu).toFixed(Math.max(0, Math.round(Math.log10(tpu))));
+  const qty = (q) => q ? q.toLocaleString() : "–";
+  const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour12: false });
+
+  function applySnapshot(s) {
+    tpu = s.ticks_per_unit || 100;
+    rows.clear(); series.clear();
+    for (const r of s.symbols) rows.set(r.symbol, r);
+    for (const [sym, pts] of Object.entries(s.history)) series.set(sym, pts);
+    tape = s.tape.slice();
+    stats = s.stats;
+    renderSymbols(true); renderTape(0); renderStats(); drawChart();
+  }
+
+  function applyUpdate(u) {
+    for (const r of u.symbols) rows.set(r.symbol, r);
+    for (const t of u.trades) {
+      let h = series.get(t.symbol);
+      if (!h) series.set(t.symbol, h = []);
+      h.push([t.t, t.price]);
+      if (h.length > HISTORY) h.splice(0, h.length - HISTORY);
+    }
+    tape = tape.concat(u.trades).slice(-TAPE_ROWS);
+    stats = u.stats;
+    renderSymbols(false); renderTape(u.trades.length); renderStats();
+    if (u.trades.some((t) => t.symbol === selected) || u.symbols.some((r) => r.symbol === selected)) drawChart();
+  }
+
+  // ── Top of book ──────────────────────────────────────────────────────────
+  const COLS = ["symbol", "bid_qty", "bid", "ask", "ask_qty", "spread", "last", "chg", "high", "low", "volume", "trades", "status"];
+  const domRows = new Map();   // symbol -> { tr, cells: {col: td}, prev: {col: value} }
+  const symbolsPlaceholder = $("symbols").tBodies[0].firstElementChild;
+
+  function cellsFor(r) {
+    const spread = r.bid != null && r.ask != null ? r.ask - r.bid : null;
+    const chg = r.last != null && r.first ? (r.last - r.first) / r.first * 100 : null;
+    return {
+      symbol: [r.symbol, "sym"],
+      bid_qty: [qty(r.bid_qty), "dim"], bid: [px(r.bid), "bid"],
+      ask: [px(r.ask), "ask"], ask_qty: [qty(r.ask_qty), "dim"],
+      spread: [px(spread), "dim"],
+      last: [px(r.last), ""],
+      chg: [chg == null ? "–" : (chg >= 0 ? "+" : "") + chg.toFixed(2) + "%", chg > 0 ? "up" : chg < 0 ? "down" : "dim"],
+      high: [px(r.high), "dim"], low: [px(r.low), "dim"],
+      volume: [qty(r.volume), ""], trades: [qty(r.trades), "dim"],
+      status: [null, ""],
+    };
+  }
+
+  function renderSymbols(rebuild) {
+    const body = $("symbols").tBodies[0];
+    if (rebuild) {
+      domRows.clear();
+      body.textContent = "";
+      if (rows.size === 0) { body.appendChild(symbolsPlaceholder); return; }
+    }
+    if (rows.size === 0) return;
+    if (!selected || !rows.has(selected)) select(rows.keys().next().value, false);
+    const ordered = [...rows.keys()].sort();
+    let needsOrder = false;
+    for (const sym of ordered) {
+      const r = rows.get(sym);
+      let d = domRows.get(sym);
+      if (!d) {
+        const tr = document.createElement("tr");
+        const cells = {};
+        for (const c of COLS) { const td = document.createElement("td"); cells[c] = td; tr.appendChild(td); }
+        tr.addEventListener("click", () => select(sym, true));
+        d = { tr, cells, prev: {} };
+        domRows.set(sym, d);
+        needsOrder = true;
+      }
+      const values = cellsFor(r);
+      for (const c of COLS) {
+        const td = d.cells[c], [text, cls] = values[c];
+        if (c === "status") {
+          const halted = r.status !== "TRADING";
+          const label = halted ? "Halted" + (r.halt_reason && r.halt_reason !== "NONE" ? " · " + r.halt_reason.toLowerCase().replace(/_/g, " ") : "") : "Trading";
+          if (td.textContent !== label) {
+            td.textContent = "";
+            const b = document.createElement("span");
+            b.className = "badge" + (halted ? " halted" : "");
+            b.textContent = label;
+            td.appendChild(b);
+          }
+          continue;
+        }
+        if (td.textContent !== text) td.textContent = text;
+        const raw = c === "bid" || c === "ask" || c === "last" ? r[c] : null;
+        let flash = "";
+        if (raw != null && d.prev[c] != null && raw !== d.prev[c]) flash = raw > d.prev[c] ? " flash-up" : " flash-down";
+        d.prev[c] = raw;
+        if (flash) { td.className = cls; void td.offsetWidth; td.className = cls + flash; }   // restarts the animation
+        else if (td.dataset.cls !== cls) td.className = cls;
+        td.dataset.cls = cls;
+      }
+      d.tr.classList.toggle("selected", sym === selected);
+    }
+    if (needsOrder || rebuild) {
+      if (symbolsPlaceholder.parentNode) symbolsPlaceholder.remove();
+      for (const sym of ordered) body.appendChild(domRows.get(sym).tr);
+    }
+  }
+
+  function select(sym, user) {
+    selected = sym;
+    for (const [s, d] of domRows) d.tr.classList.toggle("selected", s === sym);
+    if (user) window.history.replaceState(null, "", "#" + encodeURIComponent(sym));
+    drawChart();
+  }
+
+  // ── Trade tape ───────────────────────────────────────────────────────────
+  function renderTape(fresh) {
+    const body = $("tape").tBodies[0];
+    if (tape.length === 0) return;
+    body.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (let i = tape.length - 1, k = 0; i >= 0; i--, k++) {
+      const t = tape[i], tr = document.createElement("tr");
+      if (k < fresh) tr.className = "new";
+      const buy = t.side === "BUY";
+      for (const [text, cls] of [[clock(t.t), "dim"], [t.symbol, "sym l"], [buy ? "Buy" : "Sell", (buy ? "bid" : "ask") + " l"],
+                                 [qty(t.qty), ""], [px(t.price), buy ? "bid" : "ask"]]) {
+        const td = document.createElement("td");
+        td.textContent = text; td.className = cls;
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    body.appendChild(frag);
+  }
+
+  // ── Header stats ─────────────────────────────────────────────────────────
+  function renderStats() {
+    if (!stats) return;
+    $("s-trades").textContent = stats.trades.toLocaleString();
+    $("s-symbols").textContent = stats.symbols.toLocaleString();
+    const gaps = $("s-gaps");
+    gaps.textContent = stats.gaps.toLocaleString();
+    gaps.classList.toggle("bad", stats.gaps > 0);
+  }
+  setInterval(() => {
+    if (!stats) return;
+    const now = Date.now();
+    rateSamples.push([now, stats.messages]);
+    while (rateSamples.length > 1 && now - rateSamples[0][0] > 5000) rateSamples.shift();
+    const [t0, m0] = rateSamples[0];
+    $("s-rate").textContent = now - t0 >= 900 ? Math.round((stats.messages - m0) * 1000 / (now - t0)).toLocaleString() : "–";
+  }, 1000);
+
+  // ── Chart ────────────────────────────────────────────────────────────────
+  const canvas = $("chart"), wrap = $("chart-wrap"), tip = $("tooltip");
+  let hover = null, geom = null;
+
+  function niceStep(range, target) {
+    const raw = range / target, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * mag >= raw && Number.isInteger(m * mag)) return m * mag;   // whole ticks
+    return Math.max(1, 10 * mag);
+  }
+  const TIME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600].map((s) => s * 1000);
+
+  function drawChart() {
+    const css = getComputedStyle(document.documentElement);
+    const color = (n) => css.getPropertyValue(n).trim();
+    const dpr = window.devicePixelRatio || 1;
+    const W = wrap.clientWidth, H = wrap.clientHeight;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    const r = selected ? rows.get(selected) : null;
+    const pts = (selected && series.get(selected)) || [];
+    $("chart-title").textContent = selected ? selected : "Price";
+    renderQuote(r);
+    $("chart-empty").style.display = pts.length ? "none" : "grid";
+    geom = null;
+    if (!pts.length) { tip.style.display = "none"; return; }
+
+    const pad = { l: 12, r: 72, t: 16, b: 28 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    let lo = Infinity, hi = -Infinity;
+    for (const [, p] of pts) { if (p < lo) lo = p; if (p > hi) hi = p; }
+    for (const p of [r && r.bid, r && r.ask]) if (p != null && p > lo - (hi - lo + 20) && p < hi + (hi - lo + 20)) { lo = Math.min(lo, p); hi = Math.max(hi, p); }
+    const span = Math.max(hi - lo, 4);
+    lo -= span * 0.12; hi += span * 0.12;
+    let t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+    if (t1 - t0 < 2000) t0 = t1 - 2000;
+    const X = (t) => pad.l + (t - t0) / (t1 - t0) * pw;
+    const Y = (p) => pad.t + (hi - p) / (hi - lo) * ph;
+    geom = { pts, X, Y, pad, pw, ph, t0, t1 };
+
+    // Current bid and ask (dashed lines) and the last price, tagged on the
+    // axis; tags are nudged apart so that close prices stay readable, and
+    // grid labels they would cover are left out.
+    const last = pts[pts.length - 1][1];
+    const tags = [];
+    if (r && r.ask != null) tags.push({ p: r.ask, fill: color("--ask"), dashed: true });
+    if (r && r.bid != null) tags.push({ p: r.bid, fill: color("--bid"), dashed: true });
+    tags.push({ p: last, fill: color("--accent"), dashed: false });
+    const TAG_H = 18, inPlot = (y) => y >= pad.t && y <= pad.t + ph;
+    for (const t of tags) t.line = t.y = Math.round(Y(t.p)) + 0.5;
+    const shown = tags.filter((t) => inPlot(t.y)).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < shown.length; i++) shown[i].y = Math.max(shown[i].y, shown[i - 1].y + TAG_H + 2);
+
+    ctx.font = "11px system-ui, -apple-system, Segoe UI, sans-serif";
+    ctx.textBaseline = "middle";
+    // Grid and price axis.
+    const step = niceStep(hi - lo, 5);
+    ctx.strokeStyle = color("--grid"); ctx.fillStyle = color("--muted"); ctx.lineWidth = 1;
+    for (let p = Math.ceil(lo / step) * step; p <= hi; p += step) {
+      const y = Math.round(Y(p)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+      if (!shown.some((t) => Math.abs(t.y - y) < TAG_H / 2 + 6)) { ctx.textAlign = "left"; ctx.fillText(px(p), pad.l + pw + 10, y); }
+    }
+    // Time axis.
+    const tstep = TIME_STEPS.find((s) => (t1 - t0) / s <= 6) || 7200000;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    for (let t = Math.ceil(t0 / tstep) * tstep; t <= t1; t += tstep) {
+      const x = Math.round(X(t)) + 0.5;
+      ctx.strokeStyle = color("--grid");
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+      if (x > pad.l + 24 && x < pad.l + pw - 24) ctx.fillText(clock(t), x, pad.t + ph + 8);
+    }
+    ctx.strokeStyle = color("--border-strong");
+    ctx.beginPath(); ctx.moveTo(pad.l, pad.t + ph + 0.5); ctx.lineTo(pad.l + pw, pad.t + ph + 0.5); ctx.stroke();
+
+    // Price line (steps: the price holds until the next trade) and area.
+    const accent = color("--accent");
+    ctx.save();
+    ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
+    ctx.beginPath();
+    pts.forEach(([t, p], i) => { const x = X(t), y = Y(p); if (i === 0) ctx.moveTo(x, y); else { ctx.lineTo(x, Y(pts[i - 1][1])); ctx.lineTo(x, y); } });
+    const lastX = X(pts[pts.length - 1][0]);
+    ctx.lineWidth = 1.75; ctx.strokeStyle = accent; ctx.lineJoin = "round"; ctx.stroke();
+    ctx.lineTo(lastX, pad.t + ph); ctx.lineTo(X(pts[0][0]), pad.t + ph); ctx.closePath();
+    const g = ctx.createLinearGradient(0, pad.t, 0, pad.t + ph);
+    g.addColorStop(0, color("--accent-soft")); g.addColorStop(1, "transparent");
+    ctx.fillStyle = g; ctx.fill();
+    ctx.restore();
+
+    for (const t of shown) {
+      if (!t.dashed) continue;
+      ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = t.fill; ctx.globalAlpha = 0.7;
+      ctx.beginPath(); ctx.moveTo(pad.l, t.line); ctx.lineTo(pad.l + pw, t.line); ctx.stroke(); ctx.restore();
+    }
+    ctx.font = "600 11px system-ui, -apple-system, Segoe UI, sans-serif";
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    for (const t of shown) {
+      ctx.fillStyle = t.fill;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(pad.l + pw + 4, t.y - TAG_H / 2, pad.r - 8, TAG_H, 4);
+      else ctx.rect(pad.l + pw + 4, t.y - TAG_H / 2, pad.r - 8, TAG_H);
+      ctx.fill();
+      ctx.fillStyle = color("--panel");
+      ctx.fillText(px(t.p), pad.l + pw + 10, t.y);
+    }
+    ctx.font = "11px system-ui, -apple-system, Segoe UI, sans-serif";
+    ctx.fillStyle = accent;
+    ctx.beginPath(); ctx.arc(lastX, Y(last), 3, 0, Math.PI * 2); ctx.fill();
+
+    // Hover crosshair.
+    if (hover) {
+      let best = 0;
+      for (let i = 1; i < pts.length; i++) if (Math.abs(X(pts[i][0]) - hover.x) < Math.abs(X(pts[best][0]) - hover.x)) best = i;
+      const [t, p] = pts[best], x = X(t), y = Y(p);
+      ctx.strokeStyle = color("--faint"); ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(x + 0.5, pad.t); ctx.lineTo(x + 0.5, pad.t + ph); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = color("--panel"); ctx.strokeStyle = accent; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      tip.textContent = clock(t) + "  ·  " + px(p);
+      tip.style.display = "block";
+      const left = Math.min(Math.max(x + 12, 4), W - tip.offsetWidth - 4);
+      tip.style.left = left + "px"; tip.style.top = Math.max(y - 36, 4) + "px";
+    } else tip.style.display = "none";
+  }
+
+  function renderQuote(r) {
+    const q = $("quote");
+    q.textContent = "";
+    if (!r) return;
+    const part = (label, value, cls) => {
+      const s = document.createElement("span");
+      s.append(label + " ");
+      const b = document.createElement("b");
+      b.textContent = value; if (cls) b.className = cls;
+      s.appendChild(b); q.appendChild(s);
+    };
+    part("Bid", px(r.bid) + (r.bid_qty ? " × " + qty(r.bid_qty) : ""), "bid");
+    part("Ask", px(r.ask) + (r.ask_qty ? " × " + qty(r.ask_qty) : ""), "ask");
+    part("Last", px(r.last));
+    part("Vol", qty(r.volume));
+  }
+
+  canvas.addEventListener("mousemove", (e) => {
+    const b = canvas.getBoundingClientRect();
+    hover = { x: e.clientX - b.left };
+    if (!geom || hover.x < geom.pad.l || hover.x > geom.pad.l + geom.pw) hover = null;
+    drawChart();
+  });
+  canvas.addEventListener("mouseleave", () => { hover = null; drawChart(); });
+  new ResizeObserver(() => drawChart()).observe(wrap);
+
+  // ── Feed ─────────────────────────────────────────────────────────────────
+  function setConn(cls, text) { $("conn").className = "conn " + cls; $("conn-text").textContent = text; }
+  const es = new EventSource("events");
+  es.addEventListener("open", () => setConn("live", "Live"));
+  es.addEventListener("error", () => setConn("down", "Reconnecting…"));
+  es.addEventListener("snapshot", (e) => applySnapshot(JSON.parse(e.data)));
+  es.addEventListener("update", (e) => applyUpdate(JSON.parse(e.data)));
+  window.addEventListener("hashchange", () => { const s = decodeURIComponent(location.hash.slice(1)); if (rows.has(s)) select(s, false); });
+})();
+</script>
+</body>
+</html>
