@@ -9,8 +9,11 @@
 #include "lob/Pipeline.h"
 #include "lob/SpscQueue.h"
 
+#include <chrono>
 #include <cstdint>
+#include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -150,6 +153,11 @@ std::string flattenStatus(const StatusUpdate& u) {
            std::string(toString(u.status)) + ' ' + std::string(toString(u.reason));
 }
 
+std::string reportLine(OrderStatus status, RejectReason reason, Qty filled, Qty leaves) {
+    return "R " + std::string(toString(status)) + ' ' + std::string(toString(reason)) + ' ' +
+           std::to_string(filled) + ' ' + std::to_string(leaves);
+}
+
 // Single-threaded reference output: the exact message stream the pipeline
 // must reproduce, flattened to text.
 std::vector<std::string> referenceStream(const std::vector<OrderEvent>& events) {
@@ -160,9 +168,7 @@ std::vector<std::string> referenceStream(const std::vector<OrderEvent>& events) 
     engine.setStatusHandler([&](const StatusUpdate& u) { out.push_back(flattenStatus(u)); });
     for (const auto& ev : events) {
         const MatchResult r = engine.processEvent(ev);
-        out.push_back("R " + std::string(toString(r.status)) + ' ' +
-                      std::string(toString(r.reject_reason)) + ' ' + std::to_string(r.filled_qty) +
-                      ' ' + std::to_string(r.leaves_qty));
+        out.push_back(reportLine(r.status, r.reject_reason, r.filled_qty, r.leaves_qty));
     }
     return out;
 }
@@ -172,8 +178,7 @@ std::string flatten(const OutboundMsg& m) {
     if (const auto* u = std::get_if<TOBUpdate>(&m.body)) return "Q " + MessageParser::tobToCsv(*u);
     if (const auto* u = std::get_if<StatusUpdate>(&m.body)) return flattenStatus(*u);
     const auto& r = std::get<ExecReport>(m.body);
-    return "R " + std::string(toString(r.status)) + ' ' + std::string(toString(r.reject_reason)) +
-           ' ' + std::to_string(r.filled_qty) + ' ' + std::to_string(r.leaves_qty);
+    return reportLine(r.status, r.reject_reason, r.filled_qty, r.leaves_qty);
 }
 
 void runAndCompare(std::size_t events, PipelineConfig cfg, bool slow_sink) {
@@ -247,4 +252,164 @@ TEST(pipeline_rejects_are_reported) {
     ASSERT_EQ(reports[2].status, OrderStatus::ACTIVE);
     ASSERT_EQ(reports[3].order_id, 3u);   // REPLACE reports the new id
     ASSERT_EQ(reports[3].leaves_qty, 5u);
+}
+
+// ─── Sharded pipeline ─────────────────────────────────────────────────────────
+
+namespace {
+
+using BySymbol = std::map<std::string, std::vector<std::string>>;
+
+// The single-threaded engine's output split by symbol (every message an event
+// causes belongs to that event's symbol).
+BySymbol referenceBySymbol(const std::vector<OrderEvent>& events) {
+    BySymbol                  out;
+    std::vector<std::string>* cur = nullptr;
+    MatchingEngine            engine(1024);
+    engine.setTradeHandler([&](const Trade& t) { cur->push_back("T " + MessageParser::tradeToCsv(t)); });
+    engine.setTOBHandler([&](const TOBUpdate& u) { cur->push_back("Q " + MessageParser::tobToCsv(u)); });
+    engine.setStatusHandler([&](const StatusUpdate& u) { cur->push_back(flattenStatus(u)); });
+    for (const auto& ev : events) {
+        cur                 = &out[ev.symbol.str()];
+        const MatchResult r = engine.processEvent(ev);
+        cur->push_back(reportLine(r.status, r.reject_reason, r.filled_qty, r.leaves_qty));
+    }
+    return out;
+}
+
+enum class Routing {
+    HASH,          // the default
+    ROUND_ROBIN,   // symbol i on shard i % shards: every shard has work
+    LAST_SHARD,    // everything on the last shard: the others finish at once
+};
+
+// Runs `flow` through a sharded pipeline and checks that each symbol's output
+// equals the single-threaded engine's, that each shard's output is in
+// sequence order, and that every book lives on its symbol's shard only.
+void runShardedAndCompare(const std::vector<OrderEvent>& flow, PipelineConfig cfg, Routing routing, bool slow_sink) {
+    const BySymbol want = referenceBySymbol(flow);
+    std::size_t    want_total = 0;
+    for (const auto& [sym, msgs] : want) want_total += msgs.size();
+
+    BySymbol                   got;
+    std::vector<std::uint64_t> last_seq(cfg.shards, 0);
+    std::uint64_t              order_errors = 0, published = 0;
+    std::map<std::string, std::size_t> shard_of;   // filled before start(), read by the sink
+    Pipeline p(
+        [&](const OutboundMsg& m) {
+            const std::string sym   = flow.at(m.seq - 1).symbol.str();
+            const std::size_t shard = shard_of.at(sym);
+            order_errors += m.seq < last_seq[shard];
+            last_seq[shard] = m.seq;
+            got[sym].push_back(flatten(m));
+            if (slow_sink && ++published % 97 == 0) std::this_thread::yield();
+        },
+        cfg);
+    std::size_t rr = 0;
+    for (const auto& [sym, msgs] : want) {
+        if (routing == Routing::ROUND_ROBIN) p.assignSymbol(Symbol(sym), rr++ % cfg.shards);
+        if (routing == Routing::LAST_SHARD) p.assignSymbol(Symbol(sym), cfg.shards - 1);
+    }
+    for (const auto& [sym, msgs] : want) shard_of[sym] = p.shardOf(Symbol(sym));
+    p.start();
+    for (const auto& ev : flow) p.submit(ev);
+    p.stop();
+
+    ASSERT_EQ(order_errors, 0u);
+    ASSERT_EQ(p.processed(), flow.size());
+    ASSERT_EQ(p.published(), want_total);
+    ASSERT_EQ(got.size(), want.size());
+    for (const auto& [sym, w] : want) {
+        const auto& g = got[sym];
+        ASSERT_EQ(g.size(), w.size());
+        for (std::size_t i = 0; i < w.size(); ++i)
+            if (g[i] != w[i]) FAIL(sym << " message " << i << "\n  got:  " << g[i] << "\n  want: " << w[i]);
+        for (std::size_t s = 0; s < p.shards(); ++s)
+            if ((p.engine(s).getBook(Symbol(sym)) != nullptr) != (s == shard_of[sym]))
+                FAIL(sym << " has a book on shard " << s << " but is routed to shard " << shard_of[sym]);
+    }
+    ASSERT_EQ(p.queueWait().count(), flow.size());
+    ASSERT_EQ(p.service().count(), flow.size());
+    ASSERT_EQ(p.endToEnd().count(), flow.size());
+}
+
+}  // namespace
+
+TEST(sharded_pipeline_output_matches_single_threaded_engine_per_symbol) {
+    const auto flow = th::randomFlow(40'000, 11, 8);
+    for (const std::size_t shards : {2u, 3u, 5u}) {
+        for (const Routing routing : {Routing::HASH, Routing::ROUND_ROBIN, Routing::LAST_SHARD}) {
+            PipelineConfig cfg;
+            cfg.shards                   = shards;
+            cfg.expected_orders_per_book = 1024;
+            runShardedAndCompare(flow, cfg, routing, false);
+        }
+    }
+}
+
+TEST(sharded_pipeline_tiny_queues_and_slow_sink_apply_backpressure) {
+    PipelineConfig cfg;
+    cfg.shards                   = 4;
+    cfg.inbound_capacity         = 2;
+    cfg.outbound_capacity        = 2;
+    cfg.expected_orders_per_book = 1024;
+    runShardedAndCompare(th::randomFlow(20'000, 5, 6), cfg, Routing::ROUND_ROBIN, true);
+}
+
+// stop() right after a submit, while the engine threads spin on empty queues:
+// the last events must still be matched and published.
+TEST(sharded_pipeline_stop_right_after_submit_loses_nothing) {
+    const Symbol syms[] = {Symbol("AAA"), Symbol("BBB"), Symbol("CCC")};
+    for (int round = 0; round < 1000; ++round) {
+        PipelineConfig cfg;
+        cfg.shards = 1 + static_cast<std::size_t>(round % 3);
+        cfg.wait   = WaitPolicy::BUSY_SPIN;
+        std::uint64_t reports = 0;
+        Pipeline      p([&](const OutboundMsg& m) { reports += std::holds_alternative<ExecReport>(m.body); }, cfg);
+        for (std::size_t s = 0; s < cfg.shards; ++s) p.assignSymbol(syms[s], s);
+        p.start();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));   // let the threads reach their idle loops
+        for (std::size_t s = 0; s < cfg.shards; ++s)
+            p.submit(OrderEvent::limit(1, syms[s], 1, Side::BUY, 10000, 10));
+        p.stop();
+        if (p.processed() != cfg.shards || reports != cfg.shards)
+            FAIL("round " << round << ": " << p.processed() << " processed, " << reports << " reported, "
+                          << cfg.shards << " submitted");
+    }
+}
+
+TEST(sharded_pipeline_routing) {
+    auto throwsAs = [](auto f, auto tag) {
+        try {
+            f();
+        } catch (const decltype(tag)&) {
+            return true;
+        } catch (...) {
+        }
+        return false;
+    };
+    ASSERT_TRUE(throwsAs([] { PipelineConfig c; c.shards = 0; Pipeline p([](const OutboundMsg&) {}, c); },
+                         std::invalid_argument("")));
+
+    PipelineConfig cfg;
+    cfg.shards = 3;
+    Pipeline p([](const OutboundMsg&) {}, cfg);
+    ASSERT_EQ(p.shards(), 3u);
+    const Symbol a("AAPL"), m("MSFT");
+    ASSERT_EQ(p.shardOf(a), a.hash() % 3);   // by hash unless assigned
+    p.assignSymbol(a, (a.hash() + 1) % 3);
+    ASSERT_EQ(p.shardOf(a), (a.hash() + 1) % 3);
+    ASSERT_EQ(p.shardOf(m), m.hash() % 3);
+    ASSERT_TRUE(throwsAs([&] { p.assignSymbol(m, 3); }, std::out_of_range("")));
+    p.start();
+    ASSERT_TRUE(throwsAs([&] { p.assignSymbol(m, 0); }, std::logic_error("")));
+    p.submit(OrderEvent::limit(1, a, 1, Side::BUY, 10000, 10));
+    p.stop();
+    ASSERT_TRUE(p.engine(p.shardOf(a)).getBook(a) != nullptr);
+    ASSERT_TRUE(throwsAs([&] { (void)p.engine(3); }, std::out_of_range("")));
+
+    PipelineConfig one;
+    Pipeline       single([](const OutboundMsg&) {}, one);
+    ASSERT_EQ(single.shardOf(a), 0u);
+    ASSERT_EQ(single.shardOf(m), 0u);
 }

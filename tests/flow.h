@@ -2,27 +2,30 @@
 // Deterministic random multi-symbol order flow for integration tests: limits
 // (some icebergs, some GTD, some with self-trade prevention), markets, cancels
 // and replaces of live orders, stops, EXPIRE events and short HALT/RESUME
-// periods.
+// periods.  `symbols` symbols: AAA, BBB, CCC, then S3, S4, ...
 
 #include "lob/OrderEvent.h"
 
 #include <random>
+#include <string>
 #include <vector>
 
 namespace th {
 
 using namespace lob;
 
-inline std::vector<OrderEvent> randomFlow(std::size_t n, std::uint64_t seed) {
-    std::mt19937_64       rng(seed);
+inline std::vector<OrderEvent> randomFlow(std::size_t n, std::uint64_t seed, std::size_t symbols = 3) {
+    std::mt19937_64         rng(seed);
     std::vector<OrderEvent> out;
-    std::vector<OrderId>  live;
-    const Symbol          syms[] = {Symbol("AAA"), Symbol("BBB"), Symbol("CCC")};
-    bool                  halted[3] = {false, false, false};
-    OrderId               next = 1;
+    std::vector<OrderId>    live;
+    std::vector<Symbol>     syms;
+    for (std::size_t i = 0; i < symbols; ++i)
+        syms.push_back(i < 3 ? Symbol(std::string(3, static_cast<char>('A' + i))) : Symbol("S" + std::to_string(i)));
+    std::vector<bool> halted(symbols, false);
+    OrderId           next = 1;
     for (std::size_t i = 0; i < n; ++i) {
         const auto   ts   = static_cast<Timestamp>(i + 1);
-        const auto   s    = static_cast<std::size_t>(rng() % 3);
+        const auto   s    = static_cast<std::size_t>(rng() % symbols);
         const Symbol sym  = syms[s];
         const Side   side = (rng() & 1) ? Side::BUY : Side::SELL;
         const auto   px   = static_cast<Price>(9990 + rng() % 21);

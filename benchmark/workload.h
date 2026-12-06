@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <random>
 #include <vector>
 
@@ -37,7 +38,8 @@ struct Workload {
 
 class Generator {
 public:
-    explicit Generator(unsigned seed) : rng_(seed), shadow_(kSym, 1 << 16) {}
+    explicit Generator(unsigned seed, const Symbol& symbol = kSym)
+        : rng_(seed), shadow_(symbol, 1 << 16), sym_(symbol) {}
 
     Workload realistic(std::size_t n) {
         Workload w;
@@ -52,16 +54,16 @@ public:
                 const Side  side = coin() ? Side::BUY : Side::SELL;
                 const Price d    = geometric(0.25, 200);
                 const Price px   = side == Side::BUY ? mid - 1 - d : mid + 1 + d;
-                ev = OrderEvent::limit(ts, kSym, next_id_++, side, px, lot());
+                ev = OrderEvent::limit(ts, sym_, next_id_++, side, px, lot());
             } else if (roll < 48) {
                 const Side  side = coin() ? Side::BUY : Side::SELL;
                 const Price px   = side == Side::BUY ? mid + 3 : mid - 3;
-                ev = OrderEvent::limit(ts, kSym, next_id_++, side, px, lot(),
+                ev = OrderEvent::limit(ts, sym_, next_id_++, side, px, lot(),
                                        coin() ? TimeInForce::IOC : TimeInForce::GTC);
             } else if (roll < 83) {
                 if (!pickLive(ev, ts, /*replace=*/false, mid)) continue;
             } else if (roll < 88) {
-                ev = OrderEvent::market(ts, kSym, next_id_++, coin() ? Side::BUY : Side::SELL,
+                ev = OrderEvent::market(ts, sym_, next_id_++, coin() ? Side::BUY : Side::SELL,
                                         lot() / 2 + 1);
             } else if (roll < 99) {
                 if (!pickLive(ev, ts, /*replace=*/true, mid)) continue;
@@ -69,8 +71,8 @@ public:
                 const Side  side = coin() ? Side::BUY : Side::SELL;
                 const Price off  = 5 + geometric(0.2, 50);
                 ev = side == Side::BUY
-                         ? OrderEvent::stopMarket(ts, kSym, next_id_++, side, mid + off, lot())
-                         : OrderEvent::stopMarket(ts, kSym, next_id_++, side, mid - off, lot());
+                         ? OrderEvent::stopMarket(ts, sym_, next_id_++, side, mid + off, lot())
+                         : OrderEvent::stopMarket(ts, sym_, next_id_++, side, mid - off, lot());
             }
             push(w, ev);
         }
@@ -89,11 +91,11 @@ public:
                 const Side  side = coin() ? Side::BUY : Side::SELL;
                 const Price off  = static_cast<Price>(rng_() % 20) * 10;
                 const Price px   = side == Side::BUY ? mid - half_spread - off : mid + half_spread + off;
-                ev = OrderEvent::limit(ts, kSym, next_id_++, side, px, 10 + rng_() % 491);
+                ev = OrderEvent::limit(ts, sym_, next_id_++, side, px, 10 + rng_() % 491);
             } else if (roll < 8) {
                 if (!pickLive(ev, ts, false, mid)) continue;
             } else if (roll < 9) {
-                ev = OrderEvent::market(ts, kSym, next_id_++, coin() ? Side::BUY : Side::SELL,
+                ev = OrderEvent::market(ts, sym_, next_id_++, coin() ? Side::BUY : Side::SELL,
                                         10 + rng_() % 491);
             } else {
                 if (!pickLive(ev, ts, true, mid, /*deep=*/true)) continue;
@@ -126,11 +128,11 @@ private:
                 continue;
             }
             if (!replace) {
-                ev = OrderEvent::cancel(ts, kSym, id);
+                ev = OrderEvent::cancel(ts, sym_, id);
                 return true;
             }
             if (!deep && coin() && o->qty > 1) {   // qty-down in place: keeps priority
-                ev = OrderEvent::replace(ts, kSym, id, id, o->price, o->qty - 1 - rng_() % (o->qty - 1));
+                ev = OrderEvent::replace(ts, sym_, id, id, o->price, o->qty - 1 - rng_() % (o->qty - 1));
                 return true;
             }
             Price px;
@@ -141,7 +143,7 @@ private:
                 const Price d = geometric(0.25, 200);
                 px = o->side == Side::BUY ? mid - 1 - d : mid + 1 + d;
             }
-            ev = OrderEvent::replace(ts, kSym, id, next_id_++, px, lot());
+            ev = OrderEvent::replace(ts, sym_, id, next_id_++, px, lot());
             return true;
         }
         return false;
@@ -168,6 +170,38 @@ private:
     OrderBook            shadow_;
     std::vector<OrderId> live_;
     OrderId              next_id_{1};
+    Symbol               sym_;
 };
+
+// The name multiSymbol() gives symbol `i`.
+inline Symbol multiSymbolName(std::size_t i) {
+    char name[8];
+    std::snprintf(name, sizeof name, "S%03zu", i);
+    return Symbol(name);
+}
+
+// `symbols` independent realistic streams (symbols S000, S001, ...) of
+// events / symbols events each, interleaved at random.  Each symbol's events
+// keep their own order and timestamps.  peak_orders is the largest book's.
+inline Workload multiSymbol(std::size_t symbols, std::size_t events, unsigned seed) {
+    std::vector<Workload> parts;
+    for (std::size_t i = 0; i < symbols; ++i)
+        parts.push_back(Generator(seed + static_cast<unsigned>(i), multiSymbolName(i)).realistic(events / symbols));
+    std::vector<std::uint32_t> owner;
+    for (std::size_t i = 0; i < symbols; ++i) owner.insert(owner.end(), parts[i].events.size(), static_cast<std::uint32_t>(i));
+    std::shuffle(owner.begin(), owner.end(), std::mt19937_64(seed * 0x9E3779B97F4A7C15ULL + 1));
+
+    Workload                 w;
+    std::vector<std::size_t> next(symbols, 0);
+    w.events.reserve(owner.size());
+    for (const std::uint32_t i : owner) w.events.push_back(parts[i].events[next[i]++]);
+    for (const Workload& part : parts) {
+        w.peak_orders = std::max(w.peak_orders, part.peak_orders);
+        w.trades += part.trades;
+        w.final_orders += part.final_orders;
+        w.final_levels += part.final_levels;
+    }
+    return w;
+}
 
 }  // namespace lobbench

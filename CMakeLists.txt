@@ -188,6 +188,8 @@ if(LOB_BUILD_TESTS)
         add_test(NAME bench_smoke COMMAND lob_bench --events 50000 --repeat 1)
         add_test(NAME pipeline_bench_smoke
                  COMMAND lob_pipeline_bench --events 50000 --rate 200000 --yield)
+        add_test(NAME pipeline_scaling_smoke
+                 COMMAND lob_pipeline_bench --scaling --events 50000 --shards 2 --repeat 1 --yield)
         if(LOB_HAS_NET)
             add_test(NAME gateway_bench_smoke COMMAND lob_gateway_bench --orders 2000)
         endif()

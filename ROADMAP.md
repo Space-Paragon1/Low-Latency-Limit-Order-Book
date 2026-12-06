@@ -55,7 +55,7 @@ it is covered by tests in CI.
 
 ## Milestone 5 — Scale
 
-- [ ] **Symbol sharding.** N engine threads, each owning a disjoint set of symbols, fed by SPSC queues, with ordered per-symbol output. *Done when:* a benchmark shows throughput scaling with shard count and a test proves output matches the single-threaded engine per symbol.
+- [x] **Symbol sharding.** N engine threads, each owning a disjoint set of symbols, fed by SPSC queues, with ordered per-symbol output. *Done when:* a benchmark shows throughput scaling with shard count and a test proves output matches the single-threaded engine per symbol.
 
 ## Milestone 6 — Quality gates
 

@@ -151,9 +151,13 @@ the book, f = number of fills.
 
 Each book is single-threaded on purpose. A matching core is a deterministic
 state machine, and locks or atomics on the hot path would only add latency
-and nondeterminism. Real venues scale by sharding symbols across cores, each
-with its own engine. That fits this design directly, because books share no
-state.
+and nondeterminism. The threaded `Pipeline` scales out the way real venues
+do, by sharding symbols across cores: each engine thread owns a disjoint set
+of symbols (assigned explicitly, otherwise by hash) and its own
+`MatchingEngine`, fed by its own SPSC queue, and one publisher thread runs
+the output sink. Books share no state, so each symbol's output is exactly
+what the single-threaded engine produces, in the same order. Only messages
+of symbols on different shards interleave.
 
 ---
 
@@ -186,6 +190,24 @@ limits on 20 levels per side, so the book grows to about 290 k resting orders,
 roughly 7,000 per level. Throughput is 14.4 M events/s (69 ns/event), with
 p99 250 ns and p99.9 334 ns. Cancel cost does not depend on queue depth. In
 v1 this was the slowest path, because it scanned the deque.
+
+**Sharded pipeline** (`./build/release/lob_pipeline_bench --scaling`).
+Saturation throughput through the whole threaded pipeline (producer → engine
+shards → publisher) on 16 symbols spread evenly over the shards, best of 5
+runs of 3.9 M events:
+
+| Engine shards | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| M events/s | 11.5 | 17.8 | 21.2 | 24.7 | 27.0 |
+| Speedup | 1.00× | 1.55× | 1.85× | 2.15× | 2.36× |
+
+One shard is below the bare engine's 27 M/s because of the pipeline's own
+costs: two queue hops, two latency timestamps per event and the sink. The M2
+has four performance cores, so past two shards some of the busy-spinning
+threads (one producer, one publisher, N engines) run on efficiency cores, and
+the single producer and publisher bound the total. These figures come from a
+desktop under load and vary from run to run (another run reached 3.25× at
+five shards).
 
 **v1 vs v2 on the identical event stream.** The v1 benchmark source, compiled
 against each engine:
