@@ -141,6 +141,33 @@ jobs:
       - name: clang-tidy (bugprone, performance; see .clang-tidy)
         run: scripts/clang-tidy.sh build
 
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build -t lob-gateway:ci .
+
+      # The image's gateway accepts a TCP connection, the CLI works through
+      # the entrypoint, and `docker stop` (SIGTERM) shuts it down cleanly.
+      - name: Smoke test
+        run: |
+          docker image ls lob-gateway:ci
+          test "$(echo secret-token | docker run -i --rm lob-gateway:ci --hash-token)" = \
+               930bbdc51b6aed5c2a5678fd6e28dee7a05e8a4b643cfc0b4427c3efb86c0d94
+          docker run -d --name lob -p 9000:9000 lob-gateway:ci
+          for i in $(seq 1 30); do
+            if (exec 3<> /dev/tcp/127.0.0.1/9000) 2> /dev/null; then break; fi
+            sleep 1
+          done
+          (exec 3<> /dev/tcp/127.0.0.1/9000)
+          docker stop lob
+          docker logs lob
+          docker logs lob | grep -q "shutting down"
+          test "$(docker inspect -f '{{.State.ExitCode}}' lob)" = 0
+
   fuzz:
     name: Linux / Clang / libFuzzer (protocol decoders)
     runs-on: ubuntu-latest

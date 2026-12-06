@@ -1,0 +1,12 @@
+# Only what the image build copies matters; keep the context small.
+.git
+build
+out
+cmake-build-*
+output
+fuzz
+benchmark
+tests
+data
+*.md
+python
