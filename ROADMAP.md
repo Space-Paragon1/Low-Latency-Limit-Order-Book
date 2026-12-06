@@ -75,6 +75,6 @@ it is covered by tests in CI.
 
 - [ ] README rewritten for the full system (architecture, quick start, demo, benchmarks)
 - [x] `docs/PROTOCOL.md`: the complete wire specification
-- [ ] `docs/ARCHITECTURE.md`: design decisions, determinism, recovery model, threading
+- [x] `docs/ARCHITECTURE.md`: design decisions, determinism, recovery model, threading
 - [ ] `CHANGELOG.md` and version 3.0.0
 - [ ] Tag `v3.0.0` and publish a GitHub release (needs the owner's approval)

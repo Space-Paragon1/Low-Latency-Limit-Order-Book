@@ -149,9 +149,9 @@ gateway on a trusted network or behind a TLS terminator.
 | Id | Assigned by | Scope |
 |---|---|---|
 | `cl_ord_id` | Client | Names an order in requests and reports. Must be unique among the session's **live** orders; a filled or cancelled order's id may be reused |
-| `order_id` | Gateway | Exchange order id, unique for the gateway's lifetime. A replace always gets a new one |
-| `match_id` | Gateway | One per trade. The same value appears in both sides' `Executed` and in the market data `MdTrade` |
-| `session_id` | Gateway | One per connection |
+| `order_id` | Gateway | Exchange order id. Unique, also across restarts when the gateway has a journal. A replace always gets a new one |
+| `match_id` | Gateway | One per trade. The same value appears in both sides' `Executed` and in the market data `MdTrade`. Counts from 1 again after a restart |
+| `session_id` | Gateway | One per connection. Counts from 1 again after a restart |
 | `owner` | Users file (or the client, in development mode) | Participant id for self-trade prevention |
 
 ### Leaving, and what the gateway does on its own
