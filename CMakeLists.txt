@@ -255,6 +255,17 @@ if(LOB_BUILD_TESTS)
                  COMMAND lob_gateway --users ${CMAKE_CURRENT_BINARY_DIR}/no-such-users-file)
         set_tests_properties(gateway_cli_reports_startup_errors PROPERTIES
             PASS_REGULAR_EXPRESSION "lob_gateway: cannot read users file" TIMEOUT 10)
+
+        # The Python client against the gateway binary (and the client's own
+        # codec tests, including conformance with the C++ encoder).
+        find_package(Python3 3.8 COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME python_client
+                     COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -t . -v
+                     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python)
+            set_tests_properties(python_client PROPERTIES TIMEOUT 300 ENVIRONMENT
+                "LOB_GATEWAY=$<TARGET_FILE:lob_gateway>;LOB_FUZZ_CORPUS=${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/protocol;PYTHONDONTWRITEBYTECODE=1")
+        endif()
     endif()
 
     if(LOB_BUILD_BENCHMARKS)

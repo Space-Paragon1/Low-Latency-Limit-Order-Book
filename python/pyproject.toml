@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lobclient"
+version = "3.0.0.dev0"
+description = "Client for the LOB matching engine's gateway: order entry over TCP, market data over UDP"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+dependencies = []   # standard library only
+
+[tool.setuptools]
+packages = ["lobclient"]

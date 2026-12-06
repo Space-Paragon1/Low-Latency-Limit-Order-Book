@@ -67,7 +67,7 @@ it is covered by tests in CI.
 
 - [x] CMake `install` and an exported package, so other projects can `find_package(lob)`
 - [x] Dockerfile (multi-stage, runs `lob_gateway`), built in CI
-- [ ] Python client library (stdlib only): logon, orders, execution reports, market data, with integration tests against a live gateway
+- [x] Python client library (stdlib only): logon, orders, execution reports, market data, with integration tests against a live gateway
 - [ ] Live web dashboard: a market data bridge serving top of book, a trade tape and a price chart to the browser
 - [ ] One-command demo: `docker compose up` starts the gateway, trading bots and the dashboard
 
