@@ -4,8 +4,10 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <stdexcept>
 #include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
@@ -18,15 +20,22 @@ namespace {
     throw std::system_error(errno, std::generic_category(), what);
 }
 
+// An IPv4 address, or a host name resolved to its first IPv4 address (once,
+// here: e.g. a container name in a docker compose network).
 sockaddr_in makeAddr(const std::string& address, std::uint16_t port) {
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port   = htons(port);
-    const std::string host = address == "localhost" ? "127.0.0.1" : address;
-    if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) {
-        errno = EINVAL;
-        fail("invalid IPv4 address '" + address + "'");
-    }
+    if (inet_pton(AF_INET, address.c_str(), &a.sin_addr) == 1) return a;
+    addrinfo hints{};
+    hints.ai_family   = AF_INET;
+    addrinfo* found   = nullptr;
+    const int rc      = ::getaddrinfo(address.c_str(), nullptr, &hints, &found);
+    if (rc != 0 || found == nullptr)
+        throw std::runtime_error("cannot resolve '" + address + "' to an IPv4 address: " +
+                                 (rc != 0 ? gai_strerror(rc) : "no address"));
+    a.sin_addr = reinterpret_cast<const sockaddr_in*>(found->ai_addr)->sin_addr;
+    ::freeaddrinfo(found);
     return a;
 }
 

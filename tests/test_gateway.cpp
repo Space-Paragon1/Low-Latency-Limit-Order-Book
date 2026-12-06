@@ -142,6 +142,26 @@ TEST(protocol_messages_round_trip) {
     ASSERT_TRUE(peekFrame(buf, Cancel::kSize, t, sz) == Frame::OK);
 }
 
+TEST(gateway_resolves_host_names) {
+    GatewayConfig cfg;   // e.g. a container name in a docker compose network
+    cfg.bind_address = "localhost";
+    cfg.md_address   = "localhost";
+    MarketDataReceiver md;
+    cfg.md_port = md.port();
+    Gateway gw(cfg);
+    ASSERT_NE(gw.port(), 0);
+    OrderEntryClient c("localhost", gw.port());
+
+    cfg.md_address = "no-such-host.invalid";   // RFC 6761: never resolves
+    bool threw = false;
+    try {
+        Gateway bad(cfg);
+    } catch (const std::runtime_error& e) {
+        threw = std::string(e.what()).find("cannot resolve 'no-such-host.invalid'") != std::string::npos;
+    }
+    ASSERT_TRUE(threw);
+}
+
 TEST(gateway_accepts_rests_and_publishes_tob) {
     Harness h;
     auto    c = h.connect();

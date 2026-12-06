@@ -8,7 +8,8 @@
 //   lob_gateway --hash-token < token.txt
 //
 //   --md 239.1.1.1:30001   publish market data to a multicast group
-//   --md 127.0.0.1:30001   ... or to a unicast address
+//   --md 127.0.0.1:30001   ... or to a unicast address (or host name, resolved
+//                          once at start-up)
 //   --journal PATH         write-ahead journal; replayed (and resting orders
 //                          cancelled) at start-up
 //   --instruments PATH     reference data (tick/lot size, ...); only listed
