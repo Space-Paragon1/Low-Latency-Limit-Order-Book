@@ -101,6 +101,14 @@ TEST(protocol_stream_decoding_corner_cases) {
     buf[kHeaderSize + 8 + 16] = 7;   // side
     ASSERT_TRUE(decodeClientMessage(buf, NewOrder::kSize, c, n) == Frame::BAD);
 
+    // Symbols are 1-16 bytes: an all-zero symbol is BAD, in either direction.
+    encode(o, buf);
+    ASSERT_TRUE(decodeClientMessage(buf, NewOrder::kSize, c, n) == Frame::OK);
+    std::fill(buf + kHeaderSize + 8, buf + kHeaderSize + 8 + Symbol::kMaxLength, 0);
+    ASSERT_TRUE(decodeClientMessage(buf, NewOrder::kSize, c, n) == Frame::BAD);
+    ASSERT_TRUE(decodeClientMessage(buf, encode(Admin{}, buf), c, n) == Frame::BAD);
+    ASSERT_TRUE(decodeServerMessage(buf, encode(AdminAck{}, buf), s, n) == Frame::BAD);
+
     // Market data packets: the count must match and fill the datagram exactly.
     std::vector<unsigned char> pkt(kMdPacketHeader, 0);
     lob::detail::storeLE(pkt.data(), std::uint64_t{5});

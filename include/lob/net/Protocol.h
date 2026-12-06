@@ -36,9 +36,9 @@
 // numbers are contiguous across packets, so receivers detect loss.
 //
 // Decoding is strict: every reserved byte must be zero, enums must hold a
-// defined value, and text fields must be zero-padded printable ASCII, so a
-// message that decodes re-encodes to exactly the same bytes (the protocol
-// fuzz tests check this).
+// defined value, text fields must be zero-padded (credentials: printable
+// ASCII; symbols: 1-16 bytes, never empty), so a message that decodes
+// re-encodes to exactly the same bytes (the protocol fuzz tests check this).
 //
 // Each message type lists its fields once (fields()); encode and decode are
 // generated from that list, so they cannot drift apart.
@@ -392,6 +392,7 @@ struct Reader {
             while (n < T::kMaxLength && p[n] != 0) ++n;
             for (std::size_t i = n; i < T::kMaxLength; ++i) ok = ok && p[i] == 0;
             ok = ok && T::tryParse(std::string_view(reinterpret_cast<const char*>(p), n), v);
+            if constexpr (std::is_same_v<T, Symbol>) ok = ok && n > 0;   // e.g. a client that forgot to set it
             p += T::kMaxLength;
         } else if constexpr (std::is_enum_v<T>) {
             v  = static_cast<T>(*p++);

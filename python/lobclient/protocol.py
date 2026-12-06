@@ -155,7 +155,7 @@ class _Text:
             raise ProtocolError("text holds a character it may not")
 
 
-SYMBOL = _Text(16, printable=False, allow_empty=True)
+SYMBOL = _Text(16, printable=False, allow_empty=False)
 USER = _Text(16, printable=True, allow_empty=True)
 TOKEN = _Text(32, printable=True, allow_empty=True)
 

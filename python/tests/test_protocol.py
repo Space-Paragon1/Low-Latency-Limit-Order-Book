@@ -87,7 +87,12 @@ class CodecTest(unittest.TestCase):
         data[4 + 3] = ord("C")  # "AB\0C...": text after the padding
         with self.assertRaises(p.ProtocolError):
             p.decode_message(bytes(data), p.CLIENT_MESSAGES)
-        for bad in [p.Logon(user="has space"), p.Logon(token="x" * 33), p.Admin("X" * 17, p.AdminAction.HALT)]:
+        empty = bytearray(data)
+        empty[4:20] = bytes(16)  # symbols are never empty
+        with self.assertRaises(p.ProtocolError):
+            p.decode_message(bytes(empty), p.CLIENT_MESSAGES)
+        for bad in [p.Logon(user="has space"), p.Logon(token="x" * 33), p.Admin("X" * 17, p.AdminAction.HALT),
+                    p.Admin("", p.AdminAction.HALT), p.NewOrder(1, "", p.Side.BUY, 1, 1)]:
             with self.assertRaises(p.ProtocolError):
                 bad.encode()
 
