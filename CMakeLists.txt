@@ -192,6 +192,35 @@ if(LOB_BUILD_TESTS)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/GoldenTest.cmake)
     endif()
 
+    # lob_gateway's command line: malformed options print the usage text
+    # (nothing starts on a typo), --hash-token prints the digest the users
+    # file expects, and start-up errors are reported, not thrown.
+    if(LOB_BUILD_APPS AND LOB_HAS_NET)
+        set(lob_bad_gateway_args   # one case per entry, its arguments separated by |
+            "--port|abc" "--port|70000" "--port|9000x" "--md|127.0.0.1:0" "--md|:30001"
+            "--md-ttl|300" "--logon-timeout|-5" "--rate" "--rate|1e3" "--max-order-qty|-1"
+            "--max-notional|12.345" "--max-open-orders|4294967296" "--no-such-option")
+        set(i 0)
+        foreach(case IN LISTS lob_bad_gateway_args)
+            math(EXPR i "${i} + 1")
+            string(REPLACE "|" ";" args "${case}")
+            add_test(NAME gateway_cli_rejects_${i} COMMAND lob_gateway ${args})
+            # TIMEOUT: an accepted typo would start a gateway that never exits.
+            set_tests_properties(gateway_cli_rejects_${i} PROPERTIES PASS_REGULAR_EXPRESSION "usage: " TIMEOUT 10)
+        endforeach()
+        add_test(NAME gateway_cli_hash_token
+                 COMMAND sh -c "printf 'secret-token\\n' | \"$1\" --hash-token" sh $<TARGET_FILE:lob_gateway>)
+        set_tests_properties(gateway_cli_hash_token PROPERTIES
+            PASS_REGULAR_EXPRESSION "^930bbdc51b6aed5c2a5678fd6e28dee7a05e8a4b643cfc0b4427c3efb86c0d94\n$")
+        add_test(NAME gateway_cli_hash_token_rejects_spaces
+                 COMMAND sh -c "printf 'two words\\n' | \"$1\" --hash-token" sh $<TARGET_FILE:lob_gateway>)
+        set_tests_properties(gateway_cli_hash_token_rejects_spaces PROPERTIES WILL_FAIL TRUE)
+        add_test(NAME gateway_cli_reports_startup_errors
+                 COMMAND lob_gateway --users ${CMAKE_CURRENT_BINARY_DIR}/no-such-users-file)
+        set_tests_properties(gateway_cli_reports_startup_errors PROPERTIES
+            PASS_REGULAR_EXPRESSION "lob_gateway: cannot read users file" TIMEOUT 10)
+    endif()
+
     if(LOB_BUILD_BENCHMARKS)
         add_test(NAME bench_smoke COMMAND lob_bench --events 50000 --repeat 1)
         add_test(NAME pipeline_bench_smoke
