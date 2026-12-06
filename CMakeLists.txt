@@ -10,6 +10,7 @@ endif()
 option(LOB_BUILD_TESTS           "Build the test suite"                       ${LOB_TOP_LEVEL})
 option(LOB_BUILD_BENCHMARKS      "Build the benchmark harness"                ${LOB_TOP_LEVEL})
 option(LOB_BUILD_APPS            "Build the lob_main replay tool"             ${LOB_TOP_LEVEL})
+option(LOB_INSTALL               "Generate install rules and the lob package" ${LOB_TOP_LEVEL})
 option(LOB_ENABLE_SANITIZERS     "Instrument with AddressSanitizer + UBSan"   OFF)
 option(LOB_ENABLE_TSAN           "Instrument with ThreadSanitizer"            OFF)
 option(LOB_ENABLE_LTO            "Enable link-time optimisation"              OFF)
@@ -100,9 +101,15 @@ add_library(lob_core STATIC
     src/net/Auth.cpp   # portable part of the network layer: users and logon checks
 )
 add_library(lob::core ALIAS lob_core)
+include(GNUInstallDirs)
 target_include_directories(lob_core PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(lob_core PUBLIC lob_options Threads::Threads)
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(lob_core PUBLIC cxx_std_17)
+# lob_options (warnings, sanitizers, coverage) reaches everything built here
+# that links lob_core, but is not part of the installed package's interface.
+target_link_libraries(lob_core PUBLIC $<BUILD_INTERFACE:lob_options> Threads::Threads)
+set_target_properties(lob_core PROPERTIES EXPORT_NAME core)
 
 # ─── Network gateway (POSIX sockets) ─────────────────────────────────────────
 set(LOB_HAS_NET OFF)
@@ -115,6 +122,7 @@ if(UNIX)
     )
     add_library(lob::net ALIAS lob_net)
     target_link_libraries(lob_net PUBLIC lob_core)
+    set_target_properties(lob_net PROPERTIES EXPORT_NAME net)
 endif()
 
 # ─── Replay tool ─────────────────────────────────────────────────────────────
@@ -125,6 +133,34 @@ if(LOB_BUILD_APPS)
         add_executable(lob_gateway apps/gateway_main.cpp)
         target_link_libraries(lob_gateway PRIVATE lob_net)
     endif()
+endif()
+
+# ─── Install and package ─────────────────────────────────────────────────────
+# find_package(lob) then provides lob::core and, on POSIX systems, lob::net.
+if(LOB_INSTALL)
+    include(CMakePackageConfigHelpers)
+    set(LOB_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/lob)
+    set(lob_libraries lob_core)
+    if(LOB_HAS_NET)
+        list(APPEND lob_libraries lob_net)
+    endif()
+    install(TARGETS ${lob_libraries} EXPORT lobTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(DIRECTORY include/lob DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if(LOB_BUILD_APPS)
+        install(TARGETS lob_main RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        if(LOB_HAS_NET)
+            install(TARGETS lob_gateway RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        endif()
+    endif()
+    install(EXPORT lobTargets NAMESPACE lob:: FILE lobTargets.cmake DESTINATION ${LOB_CMAKE_DIR})
+    configure_package_config_file(cmake/lobConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/lobConfig.cmake
+                                  INSTALL_DESTINATION ${LOB_CMAKE_DIR})
+    write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/lobConfigVersion.cmake
+                                     VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lobConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/lobConfigVersion.cmake
+            DESTINATION ${LOB_CMAKE_DIR})
 endif()
 
 # ─── Benchmark ───────────────────────────────────────────────────────────────

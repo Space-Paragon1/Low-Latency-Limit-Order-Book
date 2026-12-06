@@ -40,6 +40,16 @@ jobs:
       - name: Test (unit + differential fuzz + golden replay + benchmark smoke)
         run: ctest --test-dir build -C Release --output-on-failure
 
+      - name: Install
+        run: cmake --install build --config Release --prefix "${{ runner.temp }}/lob"
+
+      # A separate project that uses the installed package via find_package(lob).
+      - name: Build and run a project against the installed package
+        run: |
+          cmake -S tests/package -B build-consumer --no-warn-unused-cli -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${{ runner.temp }}/lob" ${{ matrix.cmake_args }}
+          cmake --build build-consumer --config Release
+          ctest --test-dir build-consumer -C Release --output-on-failure
+
   sanitizers:
     name: Linux / Clang / ASan + UBSan
     runs-on: ubuntu-latest

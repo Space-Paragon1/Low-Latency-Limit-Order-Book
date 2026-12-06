@@ -65,7 +65,7 @@ it is covered by tests in CI.
 
 ## Milestone 7 — Packaging and demo
 
-- [ ] CMake `install` and an exported package, so other projects can `find_package(lob)`
+- [x] CMake `install` and an exported package, so other projects can `find_package(lob)`
 - [ ] Dockerfile (multi-stage, runs `lob_gateway`), built in CI
 - [ ] Python client library (stdlib only): logon, orders, execution reports, market data, with integration tests against a live gateway
 - [ ] Live web dashboard: a market data bridge serving top of book, a trade tape and a price chart to the browser
