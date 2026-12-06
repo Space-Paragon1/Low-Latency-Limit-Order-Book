@@ -1,6 +1,10 @@
 #pragma once
 // ─── LOB binary protocol ──────────────────────────────────────────────────────
 //
+// The full specification, with every message layout, the session rules and
+// a worked example, is docs/PROTOCOL.md (a test checks it against this file's
+// definitions).  In brief:
+//
 // Order entry runs over TCP; market data over UDP (unicast or multicast).
 // Every message is a 4-byte header followed by fixed-size little-endian
 // fields with no padding:

@@ -2,12 +2,15 @@
 in the committed fuzz corpus (written by the C++ code) must decode and
 re-encode to exactly the same bytes."""
 
+import enum
 import os
 import pathlib
+import re
 import unittest
 
 from lobclient import protocol as p
 
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORPUS = pathlib.Path(os.environ.get("LOB_FUZZ_CORPUS",
                                      pathlib.Path(__file__).resolve().parents[2] / "fuzz" / "corpus" / "protocol"))
 
@@ -142,6 +145,75 @@ class CppConformanceTest(unittest.TestCase):
                     again += msg.encode()
                     off += n
                 self.assertEqual(again, data)
+
+
+class SpecTest(unittest.TestCase):
+    """docs/PROTOCOL.md agrees with the codec (and so, through the
+    conformance test, with the C++ definitions): every message's type byte,
+    length and field layout, every enum value and every reject reason."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = (ROOT / "docs" / "PROTOCOL.md").read_text()
+
+    @staticmethod
+    def layout(cls):
+        """[(offset, size, field name, type)] from the codec."""
+        rows, off = [], p.HEADER_SIZE
+        for name, codec in cls.WIRE:
+            if isinstance(codec, p._Text):
+                size, typ = codec.size, f"text[{codec.size}]"
+            elif isinstance(codec, type):
+                size, typ = 1, "u8"
+            else:
+                size, typ = struct_size(codec.fmt), {"I": "u32", "Q": "u64", "q": "i64"}[codec.fmt]
+            rows.append((off, size, name, typ))
+            off += size
+        return rows
+
+    def test_message_layouts(self):
+        sections = re.findall(r"^#### (\w+) `(.)`\n\n(\d+) bytes[\s\S]*?\n\n((?:\|.*\n)+)", self.spec, re.M)
+        messages = {**p.CLIENT_MESSAGES, **p.SERVER_MESSAGES, **p.MD_MESSAGES}
+        self.assertEqual(sorted(name for name, *_ in sections), sorted(c.__name__ for c in messages.values()))
+        for name, type_char, size, table in sections:
+            cls = messages[ord(type_char)]
+            with self.subTest(name):
+                self.assertEqual((cls.__name__, cls.size()), (name, int(size)))
+                rows = [[c.strip() for c in line.strip("|").split("|")] for line in table.splitlines()[2:]]
+                documented = [(int(r[0]), int(r[1]), r[2].strip("`"), r[3].split()[0]) for r in rows]
+                self.assertEqual(documented, self.layout(cls))
+
+    def test_length_table(self):
+        rows = re.findall(r"^\| [^|]*\| `(.)` \| \[(\w+)\]\(#[^)]*\) \| (\d+) \|$", self.spec, re.M)
+        messages = {**p.CLIENT_MESSAGES, **p.SERVER_MESSAGES, **p.MD_MESSAGES}
+        self.assertEqual(len(rows), len(messages))
+        for type_char, name, size in rows:
+            self.assertEqual((messages[ord(type_char)].__name__, messages[ord(type_char)].size()), (name, int(size)))
+
+    def test_enumerations(self):
+        section = self.spec.split("## 7. Enumerations")[1].split("## 8.")[0]
+        rows = dict(re.findall(r"^\| (\w+) \| (.+) \|$", section, re.M))
+        enums = [p.Side, p.OrdType, p.TimeInForce, p.StpMode, p.TradingStatus, p.HaltReason, p.Liquidity,
+                 p.CancelReason, p.LogonRejectReason, p.AdminAction]
+        self.assertEqual(set(rows) - {"Enum"}, {e.__name__ for e in enums})
+        for e in enums:
+            with self.subTest(e.__name__):
+                pairs = re.findall(r"`(\d+|'.')`(?: \((\d+)\))? (\w+)", rows[e.__name__])
+                documented = {name: int(paren or num) for num, paren, name in pairs}
+                self.assertEqual(documented, {m.name: m.value for m in e})
+                for num, paren, name in pairs:  # a quoted letter matches its code
+                    if paren:
+                        self.assertEqual(ord(num[1]), int(paren), name)
+
+    def test_reject_reasons(self):
+        section = self.spec.split("## 8. Reject reasons")[1].split("## 9.")[0]
+        documented = {name: int(v) for v, name in re.findall(r"^\| (\d+) \| `(\w+)` \|", section, re.M)}
+        self.assertEqual(documented, {m.name: m.value for m in p.RejectReason})
+
+
+def struct_size(fmt):
+    import struct
+    return struct.calcsize("<" + fmt)
 
 
 if __name__ == "__main__":
