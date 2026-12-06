@@ -261,7 +261,7 @@ footer { color: var(--faint); font-size: 12px; text-align: center; padding: 0 24
     for (const [sym, pts] of Object.entries(s.history)) series.set(sym, pts);
     tape = s.tape.slice();
     stats = s.stats;
-    renderSymbols(true); renderTape(0); renderStats(); drawChart();
+    renderSymbols(true); renderTape(0); renderStats(); renderRate(); drawChart();
   }
 
   function applyUpdate(u) {
@@ -391,14 +391,19 @@ footer { color: var(--faint); font-size: 12px; text-align: center; padding: 0 24
     gaps.textContent = stats.gaps.toLocaleString();
     gaps.classList.toggle("bad", stats.gaps > 0);
   }
-  setInterval(() => {
+  // Messages per second over the last 5 s; until a second has passed, the
+  // average since the dashboard started.
+  function renderRate() {
     if (!stats) return;
     const now = Date.now();
     rateSamples.push([now, stats.messages]);
     while (rateSamples.length > 1 && now - rateSamples[0][0] > 5000) rateSamples.shift();
     const [t0, m0] = rateSamples[0];
-    $("s-rate").textContent = now - t0 >= 900 ? Math.round((stats.messages - m0) * 1000 / (now - t0)).toLocaleString() : "–";
-  }, 1000);
+    const rate = now - t0 >= 900 ? (stats.messages - m0) * 1000 / (now - t0)
+               : now - stats.started >= 1000 ? stats.messages * 1000 / (now - stats.started) : null;
+    $("s-rate").textContent = rate == null ? "–" : Math.round(rate).toLocaleString();
+  }
+  setInterval(renderRate, 1000);
 
   // ── Chart ────────────────────────────────────────────────────────────────
   const canvas = $("chart"), wrap = $("chart-wrap"), tip = $("tooltip");

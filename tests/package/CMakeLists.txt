@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(lob_package_consumer LANGUAGES CXX)
 
-find_package(lob 2 CONFIG REQUIRED COMPONENTS core)
+find_package(lob 3 CONFIG REQUIRED COMPONENTS core)
 
 add_executable(consumer main.cpp)
 if(TARGET lob::net)   # POSIX builds; brings lob::core with it

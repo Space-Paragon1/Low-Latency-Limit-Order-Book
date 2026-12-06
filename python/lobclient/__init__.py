@@ -46,6 +46,6 @@ from .protocol import (
     to_ticks,
 )
 
-__version__ = "3.0.0.dev0"
+__version__ = "3.0.0"
 
 __all__ = [name for name in dir() if not name.startswith("_")]

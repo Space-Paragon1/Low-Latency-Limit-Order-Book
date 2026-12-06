@@ -1,6 +1,6 @@
 # Package configuration for the lob limit order book.
 #
-#   find_package(lob 2 CONFIG REQUIRED)
+#   find_package(lob 3 CONFIG REQUIRED)
 #   target_link_libraries(app PRIVATE lob::core)   # engine, pipeline, journal
 #   target_link_libraries(app PRIVATE lob::net)    # gateway and client (POSIX only)
 

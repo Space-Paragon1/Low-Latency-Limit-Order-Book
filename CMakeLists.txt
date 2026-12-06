@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LimitOrderBook VERSION 2.0.0 LANGUAGES CXX)
+project(LimitOrderBook VERSION 3.0.0 LANGUAGES CXX)
 
 # ─── Options ─────────────────────────────────────────────────────────────────
 set(LOB_TOP_LEVEL OFF)
@@ -251,8 +251,9 @@ if(LOB_BUILD_TESTS)
         add_test(NAME gateway_cli_hash_token_rejects_spaces
                  COMMAND sh -c "printf 'two words\\n' | \"$1\" --hash-token" sh $<TARGET_FILE:lob_gateway>)
         set_tests_properties(gateway_cli_hash_token_rejects_spaces PROPERTIES WILL_FAIL TRUE)
+        # --port 0: an ephemeral port, so the test does not depend on 9000 being free.
         add_test(NAME gateway_cli_reports_startup_errors
-                 COMMAND lob_gateway --users ${CMAKE_CURRENT_BINARY_DIR}/no-such-users-file)
+                 COMMAND lob_gateway --port 0 --users ${CMAKE_CURRENT_BINARY_DIR}/no-such-users-file)
         set_tests_properties(gateway_cli_reports_startup_errors PROPERTIES
             PASS_REGULAR_EXPRESSION "lob_gateway: cannot read users file" TIMEOUT 10)
 
