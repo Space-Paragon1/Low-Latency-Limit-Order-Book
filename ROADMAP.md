@@ -77,4 +77,4 @@ it is covered by tests in CI.
 - [x] `docs/PROTOCOL.md`: the complete wire specification
 - [x] `docs/ARCHITECTURE.md`: design decisions, determinism, recovery model, threading
 - [x] `CHANGELOG.md` and version 3.0.0
-- [ ] Tag `v3.0.0` and publish a GitHub release (needs the owner's approval)
+- [x] Tag `v3.0.0` and publish a GitHub release ([v3.0.0](https://github.com/Space-Paragon1/Low-Latency-Limit-Order-Book/releases/tag/v3.0.0))
