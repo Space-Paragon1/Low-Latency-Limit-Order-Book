@@ -8,6 +8,7 @@
 #include "lob/net/Socket.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
@@ -80,6 +81,7 @@ struct Gateway::Impl {
     std::unique_ptr<UserDirectory> users;   // null: no authentication (development mode)
 
     std::unordered_map<std::uint32_t, std::unique_ptr<Session>> sessions;
+    std::atomic<std::size_t>                                     session_count{0};   // sessions.size(), for any thread
     std::unordered_map<std::string, Account>                     accounts;   // by username
     std::unordered_map<OrderId, OrderRef>                        orders;
     std::vector<pollfd>                                          pfds;
@@ -608,6 +610,7 @@ struct Gateway::Impl {
                                         steadyNs());
             ++stats.sessions_accepted;
             sessions.emplace(s->id, std::move(s));
+            session_count.store(sessions.size(), std::memory_order_release);
         }
     }
 
@@ -649,6 +652,7 @@ struct Gateway::Impl {
                 ++it;
             }
         }
+        session_count.store(sessions.size(), std::memory_order_release);
     }
 };
 
@@ -676,6 +680,8 @@ void Gateway::run(const std::atomic<bool>& stop) {
 
 const GatewayStats&   Gateway::stats() const noexcept { return impl_->stats; }
 const MatchingEngine& Gateway::engine() const noexcept { return impl_->engine; }
-std::size_t           Gateway::sessionCount() const noexcept { return impl_->sessions.size(); }
+std::size_t           Gateway::sessionCount() const noexcept {
+    return impl_->session_count.load(std::memory_order_acquire);
+}
 
 }  // namespace lob::net

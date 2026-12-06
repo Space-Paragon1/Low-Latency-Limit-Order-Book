@@ -360,7 +360,8 @@ TEST(sharded_pipeline_tiny_queues_and_slow_sink_apply_backpressure) {
 // the last events must still be matched and published.
 TEST(sharded_pipeline_stop_right_after_submit_loses_nothing) {
     const Symbol syms[] = {Symbol("AAA"), Symbol("BBB"), Symbol("CCC")};
-    for (int round = 0; round < 1000; ++round) {
+    const int    rounds = th::kThreadSanitizer ? 60 : 1000;
+    for (int round = 0; round < rounds; ++round) {
         PipelineConfig cfg;
         cfg.shards = 1 + static_cast<std::size_t>(round % 3);
         cfg.wait   = WaitPolicy::BUSY_SPIN;

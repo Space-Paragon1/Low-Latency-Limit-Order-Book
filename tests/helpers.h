@@ -19,6 +19,20 @@ using lob::TimeInForce;
 
 inline const lob::Symbol kSym{"SYM"};
 
+// True in a ThreadSanitizer build, where threads run 5-15x slower: stress
+// loops scale down (TSan checks the memory ordering directly instead).
+#if defined(__SANITIZE_THREAD__)
+inline constexpr bool kThreadSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+inline constexpr bool kThreadSanitizer = true;
+#else
+inline constexpr bool kThreadSanitizer = false;
+#endif
+#else
+inline constexpr bool kThreadSanitizer = false;
+#endif
+
 // Orders use their id as the timestamp, which keeps traces readable.
 inline OrderEvent buy(OrderId id, Price px, Qty qty, TimeInForce tif = TimeInForce::GTC) {
     return OrderEvent::limit(id, kSym, id, Side::BUY, px, qty, tif);

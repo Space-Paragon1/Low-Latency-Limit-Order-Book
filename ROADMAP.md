@@ -59,7 +59,7 @@ it is covered by tests in CI.
 
 ## Milestone 6 — Quality gates
 
-- [ ] ThreadSanitizer CI job for the pipeline, sharding and gateway tests
+- [x] ThreadSanitizer CI job for the pipeline, sharding and gateway tests
 - [ ] Code coverage job (llvm-cov) with a summary in the CI run
 - [ ] clang-tidy (bugprone, performance) in CI, clean
 

@@ -60,6 +60,32 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
 
+  tsan:
+    name: Linux / Clang / ThreadSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # TSan's shadow memory layout does not fit the 32-bit mmap ASLR entropy
+      # of recent Ubuntu kernels ("unexpected memory mapping").
+      - name: Reduce ASLR entropy for TSan
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
+          -DLOB_ENABLE_TSAN=ON -DLOB_WARNINGS_AS_ERRORS=ON -DLOB_BUILD_BENCHMARKS=OFF -DLOB_BUILD_APPS=OFF
+
+      - name: Build
+        run: cmake --build build --target lob_tests --parallel
+
+      # The whole unit suite; the threaded parts are the pipeline (one and
+      # many shards), SPSC queue and gateway tests.  Any report fails the job.
+      - name: Test
+        run: ./build/lob_tests
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+
   fuzz:
     name: Linux / Clang / libFuzzer (protocol decoders)
     runs-on: ubuntu-latest

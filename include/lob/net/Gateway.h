@@ -99,6 +99,7 @@ public:
     // Not synchronised: read only from the gateway's thread or after run() returns.
     [[nodiscard]] const GatewayStats&   stats()  const noexcept;
     [[nodiscard]] const MatchingEngine& engine() const noexcept;
+    // Open client sessions.  Safe to read from any thread.
     [[nodiscard]] std::size_t           sessionCount() const noexcept;
 
 private:
