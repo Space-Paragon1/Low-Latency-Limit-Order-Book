@@ -110,16 +110,16 @@ std::string Sha256::toHex(const Digest& d) {
 
 std::optional<Sha256::Digest> Sha256::fromHex(std::string_view hex) noexcept {
     if (hex.size() != 64) return std::nullopt;
-    auto nibble = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
+    auto nibble = [](char c) -> unsigned {   // 16: not a hex digit
+        if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<unsigned>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<unsigned>(c - 'A' + 10);
+        return 16;
     };
     Digest d{};
     for (std::size_t i = 0; i < d.size(); ++i) {
-        const int hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0) return std::nullopt;
+        const unsigned hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
+        if (hi > 15 || lo > 15) return std::nullopt;
         d[i] = static_cast<std::uint8_t>(hi << 4 | lo);
     }
     return d;

@@ -149,7 +149,7 @@ private:
     void engineLoop(Shard& shard);
     void publisherLoop();
     void process(Shard& shard, const InboundMsg& in);
-    void emit(Shard& shard, OutboundMsg&& msg);
+    void emit(Shard& shard, const OutboundMsg& msg);
     void idle(unsigned& spins) const noexcept;
     [[nodiscard]] bool enginesFinished() noexcept;   // publisher thread (consumer side)
 

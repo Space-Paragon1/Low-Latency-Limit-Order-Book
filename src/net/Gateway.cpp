@@ -557,13 +557,10 @@ struct Gateway::Impl {
                 if (static_cast<std::size_t>(n) < sizeof buf) break;
                 continue;
             }
-            if (n == 0) {
-                s.closing = true;   // orderly shutdown by the client
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                s.closing = true;
-            }
+            if (n < 0 && errno == EINTR) continue;
+            // n == 0: orderly shutdown by the client; otherwise an error,
+            // unless the socket is merely drained.
+            if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) s.closing = true;
             break;
         }
         processInput(s);
@@ -660,13 +657,13 @@ Gateway::Gateway(GatewayConfig config) : impl_(std::make_unique<Impl>(std::move(
 
 Gateway::~Gateway() {
     if (!impl_) return;
-    for (auto& [id, s] : impl_->sessions) impl_->closeSession(*s);
-    impl_->sessions.clear();
-    if (impl_->journal) {
-        try {
-            impl_->journal->close();
-        } catch (...) {
-        }
+    try {
+        // Cancels every session's resting orders (journaled) before closing.
+        for (auto& [id, s] : impl_->sessions) impl_->closeSession(*s);
+        impl_->sessions.clear();
+        if (impl_->journal) impl_->journal->close();
+    } catch (...) {
+        // Destructors must not throw; the journal is written on every append anyway.
     }
 }
 

@@ -19,7 +19,7 @@ std::string_view trim(std::string_view s) noexcept {
     const std::size_t a = s.find_first_not_of(ws);
     if (a == std::string_view::npos) return {};
     const std::size_t b = s.find_last_not_of(ws);
-    return s.substr(a, b - a + 1);
+    return std::string_view(s.data() + a, b - a + 1);
 }
 
 bool iequals(std::string_view a, std::string_view b) noexcept {

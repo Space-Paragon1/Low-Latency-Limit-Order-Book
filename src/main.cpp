@@ -43,7 +43,9 @@ void ensureParentDir(const std::string& file) {
 
 }  // namespace
 
-int main(int argc, char* argv[]) {
+namespace {
+
+int run(int argc, char* argv[]) {
     bool        strict = false;
     bool        quiet  = false;
     std::string instruments_path;
@@ -177,4 +179,17 @@ int main(int argc, char* argv[]) {
               << "[INFO ] Replay time    : " << ms << " ms (" << static_cast<std::uint64_t>(rate)
               << " events/s, including output)\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] " << e.what() << '\n';
+    } catch (...) {
+        std::cerr << "[ERROR] unknown error\n";
+    }
+    return 1;
 }

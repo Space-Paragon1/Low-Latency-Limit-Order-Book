@@ -51,7 +51,7 @@ std::string parseLimit(std::string_view attr, RiskOverrides& r) {
     } else if (iequals(key, "max_notional")) {
         const auto p = MessageParser::parsePrice(val);
         if (!p) return "invalid max_notional (expected a price, e.g. 250000.00)";
-        r.max_notional = *p;
+        r.max_notional = p;
     } else if (iequals(key, "max_open")) {
         std::uint32_t n = 0;
         if (!parseCount(val, n)) return "invalid max_open";

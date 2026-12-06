@@ -61,7 +61,7 @@ it is covered by tests in CI.
 
 - [x] ThreadSanitizer CI job for the pipeline, sharding and gateway tests
 - [x] Code coverage job (llvm-cov) with a summary in the CI run
-- [ ] clang-tidy (bugprone, performance) in CI, clean
+- [x] clang-tidy (bugprone, performance) in CI, clean
 
 ## Milestone 7 — Packaging and demo
 

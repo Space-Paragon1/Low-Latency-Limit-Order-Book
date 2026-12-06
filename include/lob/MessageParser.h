@@ -42,7 +42,7 @@ namespace lob {
 class MessageParser {
 public:
     struct LineResult {
-        enum class Kind { EVENT, SKIP, INVALID };   // (avoids the Windows ERROR macro)
+        enum class Kind : std::uint8_t { EVENT, SKIP, INVALID };   // (avoids the Windows ERROR macro)
         Kind             kind{Kind::SKIP};
         OrderEvent       event;
         std::string_view error;   // static string; set when kind == INVALID

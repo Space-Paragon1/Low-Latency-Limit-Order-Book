@@ -4,6 +4,7 @@
 
 #include "lob/Threading.h"
 
+#include <algorithm>
 #include <thread>
 
 #if defined(__linux__)
@@ -45,11 +46,19 @@ void markLatencyCritical() noexcept {
 }
 
 void nameThisThread(const std::string& name) noexcept {
+#if defined(__linux__) || defined(__APPLE__)
 #if defined(__linux__)
-    const std::string n = name.substr(0, 15);
-    pthread_setname_np(pthread_self(), n.c_str());
-#elif defined(__APPLE__)
-    pthread_setname_np(name.substr(0, 63).c_str());
+    constexpr std::size_t kMax = 15;   // characters, plus the terminator
+#else
+    constexpr std::size_t kMax = 63;
+#endif
+    char buf[kMax + 1] = {};   // truncated without allocating
+    std::copy_n(name.data(), std::min(name.size(), kMax), buf);
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), buf);
+#else
+    pthread_setname_np(buf);
+#endif
 #else
     (void)name;
 #endif

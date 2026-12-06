@@ -33,8 +33,8 @@ public:
     }
 
     // `free_` always has capacity for every object the pool owns, so this
-    // push_back can never reallocate.
-    void release(T* obj) noexcept { free_.push_back(obj); }
+    // push_back can never reallocate (or throw).
+    void release(T* obj) noexcept { free_.push_back(obj); }   // NOLINT(bugprone-exception-escape)
 
     // Pre-allocates (and, through value-initialisation, pre-faults) storage for
     // at least `n` objects in total.

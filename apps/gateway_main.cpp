@@ -38,11 +38,14 @@
 #include "lob/net/Protocol.h"
 
 #include <atomic>
+#include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -52,49 +55,65 @@ std::atomic<bool> g_stop{false};
 
 extern "C" void onSignal(int) { g_stop = true; }
 
+// Parses all of `s` as a decimal integer in [lo, hi].
+template <class T>
+bool parseInt(const char* s, T& out, T lo = std::numeric_limits<T>::min(), T hi = std::numeric_limits<T>::max()) {
+    const char* end = s + std::strlen(s);
+    T           v{};
+    const auto [ptr, ec] = std::from_chars(s, end, v);
+    if (ec != std::errc() || ptr != end || ptr == s || v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+
 bool parseArgs(int argc, char** argv, lob::net::GatewayConfig& c) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
-        const char* v = nullptr;
-        if (a == "--busy-poll") { c.busy_poll = true; continue; }
-        if (a == "--bind" && (v = next())) {
+        if (a == "--busy-poll") {
+            c.busy_poll = true;
+            continue;
+        }
+        if (i + 1 >= argc) return false;   // every other option takes a value
+        const char* v  = argv[++i];
+        bool        ok = true;
+        if (a == "--bind") {
             c.bind_address = v;
-        } else if (a == "--port" && (v = next())) {
-            c.port = static_cast<std::uint16_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--md" && (v = next())) {
-            const std::string s = v;
-            const auto colon = s.rfind(':');
-            if (colon == std::string::npos) return false;
-            c.md_address = s.substr(0, colon);
-            c.md_port    = static_cast<std::uint16_t>(std::strtoul(s.c_str() + colon + 1, nullptr, 10));
-        } else if (a == "--md-ttl" && (v = next())) {
-            c.md_ttl = std::atoi(v);
-        } else if (a == "--journal" && (v = next())) {
+        } else if (a == "--port") {
+            ok = parseInt(v, c.port);
+        } else if (a == "--md") {
+            const std::string_view s     = v;
+            const auto             colon = s.rfind(':');
+            ok = colon != std::string_view::npos && colon != 0 &&
+                 parseInt(v + colon + 1, c.md_port, std::uint16_t{1});
+            if (ok) c.md_address = std::string(s.substr(0, colon));
+        } else if (a == "--md-ttl") {
+            ok = parseInt(v, c.md_ttl, 0, 255);
+        } else if (a == "--journal") {
             c.journal_path = v;
-        } else if (a == "--instruments" && (v = next())) {
+        } else if (a == "--instruments") {
             c.instruments_path = v;
-        } else if (a == "--users" && (v = next())) {
+        } else if (a == "--users") {
             c.users_path = v;
-        } else if (a == "--logon-timeout" && (v = next())) {
-            c.logon_timeout_ms = std::atoi(v);
-        } else if (a == "--rate" && (v = next())) {
-            c.max_msgs_per_sec = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--burst" && (v = next())) {
-            c.msg_burst = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--rate-drop-after" && (v = next())) {
-            c.rate_drop_after = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
-        } else if (a == "--max-order-qty" && (v = next())) {
-            c.risk_limits.max_order_qty = std::strtoull(v, nullptr, 10);
-        } else if (a == "--max-notional" && (v = next())) {
+        } else if (a == "--logon-timeout") {
+            ok = parseInt(v, c.logon_timeout_ms, 0);
+        } else if (a == "--rate") {
+            ok = parseInt(v, c.max_msgs_per_sec);
+        } else if (a == "--burst") {
+            ok = parseInt(v, c.msg_burst);
+        } else if (a == "--rate-drop-after") {
+            ok = parseInt(v, c.rate_drop_after);
+        } else if (a == "--max-order-qty") {
+            ok = parseInt(v, c.risk_limits.max_order_qty);
+        } else if (a == "--max-notional") {
             const auto p = lob::MessageParser::parsePrice(v);
-            if (!p) return false;
-            c.risk_limits.max_notional = *p;
-        } else if (a == "--max-open-orders" && (v = next())) {
-            c.risk_limits.max_open_orders = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+            ok           = p.has_value();
+            if (ok) c.risk_limits.max_notional = *p;
+        } else if (a == "--max-open-orders") {
+            ok = parseInt(v, c.risk_limits.max_open_orders);
         } else {
             return false;
         }
+        if (!ok) return false;
     }
     return true;
 }
@@ -113,9 +132,7 @@ int hashToken() {
     return 0;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--hash-token") return hashToken();
     lob::net::GatewayConfig cfg;
     cfg.port = 9000;
@@ -156,4 +173,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "lob_gateway: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "lob_gateway: unknown error\n");
+    }
+    return 1;
 }

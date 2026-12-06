@@ -14,9 +14,9 @@ namespace lob {
 // instructions and never allocates, so it can sit on a hot path.
 class LatencyHistogram {
 public:
-    static constexpr int kSubBits = 5;   // 32 sub-buckets per octave
-    static constexpr int kSub     = 1 << kSubBits;
-    static constexpr int kOctaves = 64 - kSubBits + 1;
+    static constexpr unsigned kSubBits = 5;   // 32 sub-buckets per octave
+    static constexpr unsigned kSub     = 1U << kSubBits;
+    static constexpr unsigned kOctaves = 64 - kSubBits + 1;
 
     void record(std::uint64_t v) noexcept {
         ++counts_[index(v)];
@@ -60,8 +60,8 @@ public:
 private:
     static std::size_t index(std::uint64_t v) noexcept {
         if (v < kSub) return static_cast<std::size_t>(v);   // octave 0 is exact
-        const int msb   = 63 - clz(v);
-        const int shift = msb - kSubBits;
+        const auto     msb   = static_cast<unsigned>(63 - clz(v));   // >= kSubBits here
+        const unsigned shift = msb - kSubBits;
         const auto sub  = static_cast<std::size_t>((v >> shift) & (kSub - 1));
         return static_cast<std::size_t>(shift + 1) * kSub + sub;
     }
@@ -70,7 +70,7 @@ private:
         const std::size_t octave = i / kSub;
         const std::uint64_t sub  = i % kSub;
         if (octave == 0) return sub;
-        const auto shift = static_cast<int>(octave - 1);
+        const auto shift = static_cast<unsigned>(octave - 1);
         const std::uint64_t base = (std::uint64_t{kSub} | sub) << shift;
         return base + ((std::uint64_t{1} << shift) - 1);
     }

@@ -115,6 +115,22 @@ jobs:
           name: coverage-html
           path: build/coverage-html
 
+  clang-tidy:
+    name: Linux / clang-tidy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned, so findings do not change with the runner image.
+      - name: Install clang-tidy
+        run: pipx install clang-tidy==23.1.6
+
+      - name: Configure (compile database)
+        run: cmake -S . -B build -DCMAKE_CXX_COMPILER=clang++
+
+      - name: clang-tidy (bugprone, performance; see .clang-tidy)
+        run: scripts/clang-tidy.sh build
+
   fuzz:
     name: Linux / Clang / libFuzzer (protocol decoders)
     runs-on: ubuntu-latest

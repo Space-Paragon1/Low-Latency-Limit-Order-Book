@@ -452,7 +452,7 @@ constexpr std::size_t messageSize(MsgType t) noexcept {
     return 0;
 }
 
-enum class Frame { INCOMPLETE, OK, BAD };
+enum class Frame : std::uint8_t { INCOMPLETE, OK, BAD };
 
 // Inspects the front of a byte stream.  OK: a whole, well-formed-length
 // message of `type` and `size` is available.  BAD: the stream is corrupt
@@ -487,13 +487,14 @@ bool decodeAs(const unsigned char* p, std::size_t size, Variant& out) {
 template <class Variant, std::size_t... I>
 Frame decodeOneOf(const unsigned char* p, std::size_t avail, Variant& out, std::size_t& size,
                   std::index_sequence<I...>) {
-    MsgType     type{};
-    const Frame f = peekFrame(p, avail, type, size);
+    MsgType     type = MsgType::LOGON;   // set by peekFrame
+    const Frame f    = peekFrame(p, avail, type, size);
     if (f != Frame::OK) return f;
-    bool ok = false;
     // Exactly one alternative has this type, if any does.
-    ((type == std::variant_alternative_t<I, Variant>::kType &&
-      (ok = decodeAs<std::variant_alternative_t<I, Variant>>(p, size, out))) || ...);
+    const bool ok = ((type == std::variant_alternative_t<I, Variant>::kType
+                          ? decodeAs<std::variant_alternative_t<I, Variant>>(p, size, out)
+                          : false) ||
+                     ...);
     return ok ? Frame::OK : Frame::BAD;
 }
 

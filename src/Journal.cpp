@@ -151,7 +151,11 @@ JournalWriter::JournalWriter(JournalWriter&& o) noexcept
 
 JournalWriter& JournalWriter::operator=(JournalWriter&& o) noexcept {
     if (this != &o) {
-        try { close(); } catch (...) {}
+        try {
+            close();
+        } catch (...) {
+            // A noexcept move must not throw; close() explicitly to observe errors.
+        }
         file_        = o.file_;
         path_        = std::move(o.path_);
         next_seq_    = o.next_seq_;

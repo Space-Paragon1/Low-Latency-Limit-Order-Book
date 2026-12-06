@@ -1,0 +1,4 @@
+# poll() events and fcntl() flags are int / short by definition, so masking
+# them is signed bitwise arithmetic by design.
+InheritParentConfig: true
+Checks: -bugprone-signed-bitwise

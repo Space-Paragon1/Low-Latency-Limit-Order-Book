@@ -69,7 +69,7 @@ bool Pipeline::trySubmit(const OrderEvent& event) {
     msg.event         = event;
     msg.seq           = next_seq_;
     msg.ingress_ticks = config_.measure_latency ? clock::ticks() : 0;
-    if (!shards_[shardOf(event.symbol)]->inbound.tryPush(std::move(msg))) return false;
+    if (!shards_[shardOf(event.symbol)]->inbound.tryPush(msg)) return false;
     ++next_seq_;
     return true;
 }
@@ -101,9 +101,9 @@ void Pipeline::idle(unsigned& spins) const noexcept {
 
 // ─── Engine stage (one thread per shard) ──────────────────────────────────────
 
-void Pipeline::emit(Shard& shard, OutboundMsg&& msg) {
+void Pipeline::emit(Shard& shard, const OutboundMsg& msg) {
     unsigned spins = 0;
-    while (!shard.outbound.tryPush(std::move(msg))) idle(spins);   // back-pressure
+    while (!shard.outbound.tryPush(msg)) idle(spins);   // back-pressure
 }
 
 void Pipeline::process(Shard& shard, const InboundMsg& in) {
