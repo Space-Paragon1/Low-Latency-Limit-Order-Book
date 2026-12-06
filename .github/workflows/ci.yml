@@ -86,6 +86,35 @@ jobs:
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
 
+  coverage:
+    name: Linux / Clang / Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+          -DLOB_ENABLE_COVERAGE=ON -DLOB_BUILD_BENCHMARKS=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/build/profiles/%p-%m.profraw
+
+      # Table in the run's summary page; fails below 90% line coverage.
+      - name: Report
+        run: scripts/coverage.sh build 90
+
+      - name: Upload HTML report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: build/coverage-html
+
   fuzz:
     name: Linux / Clang / libFuzzer (protocol decoders)
     runs-on: ubuntu-latest
