@@ -1,5 +1,7 @@
 #include "lob/net/Auth.h"
 
+#include "lob/MessageParser.h"
+
 #include <charconv>
 #include <fstream>
 #include <limits>
@@ -26,18 +28,50 @@ bool iequals(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
+template <class T>
+bool parseCount(std::string_view s, T& out) noexcept {
+    std::uint64_t v = 0;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (s.empty() || ec != std::errc() || end != s.data() + s.size() || v > std::numeric_limits<T>::max())
+        return false;
+    out = static_cast<T>(v);
+    return true;
+}
+
+// Parses a `key=value` risk limit; returns an error message or "".
+std::string parseLimit(std::string_view attr, RiskOverrides& r) {
+    const std::size_t eq = attr.find('=');
+    if (eq == std::string_view::npos) return "expected limit=value after the role";
+    const std::string_view key = trim(attr.substr(0, eq));
+    const std::string_view val = trim(attr.substr(eq + 1));
+    if (iequals(key, "max_qty")) {
+        Qty q = 0;
+        if (!parseCount(val, q)) return "invalid max_qty";
+        r.max_order_qty = q;
+    } else if (iequals(key, "max_notional")) {
+        const auto p = MessageParser::parsePrice(val);
+        if (!p) return "invalid max_notional (expected a price, e.g. 250000.00)";
+        r.max_notional = *p;
+    } else if (iequals(key, "max_open")) {
+        std::uint32_t n = 0;
+        if (!parseCount(val, n)) return "invalid max_open";
+        r.max_open_orders = n;
+    } else {
+        return "unknown limit " + std::string(key) + " (expected max_qty, max_notional or max_open)";
+    }
+    return {};
+}
+
 // Parses one non-blank, non-comment line; returns an error message or "".
 std::string parseUser(std::string_view line, User& u) {
-    std::string_view f[4];
-    std::size_t      n = 0;
+    std::vector<std::string_view> f;
     for (;;) {
         const std::size_t comma = line.find(',');
-        if (n == 4) return "expected 4 fields: username,token_sha256,participant_id,role";
-        f[n++] = trim(line.substr(0, comma));
+        f.push_back(trim(line.substr(0, comma)));
         if (comma == std::string_view::npos) break;
         line.remove_prefix(comma + 1);
     }
-    if (n != 4) return "expected 4 fields: username,token_sha256,participant_id,role";
+    if (f.size() < 4) return "expected username,token_sha256,participant_id,role[,limit=value...]";
     if (!UserDirectory::validName(f[0])) return "invalid username (1-16 characters from A-Z a-z 0-9 _ . -)";
     const auto digest = Sha256::fromHex(f[1]);
     if (!digest) return "invalid token_sha256 (expected 64 hex digits)";
@@ -54,7 +88,10 @@ std::string parseUser(std::string_view line, User& u) {
     } else {
         return "invalid role (expected trader or admin)";
     }
-    u = User{std::string(f[0]), *digest, static_cast<OwnerId>(id), role};
+    RiskOverrides risk;
+    for (std::size_t i = 4; i < f.size(); ++i)
+        if (std::string err = parseLimit(f[i], risk); !err.empty()) return err;
+    u = User{std::string(f[0]), *digest, static_cast<OwnerId>(id), role, risk};
     return {};
 }
 

@@ -3,7 +3,8 @@
 //   lob_gateway [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]
 //               [--journal PATH] [--instruments PATH] [--users PATH]
 //               [--logon-timeout MS] [--rate N] [--burst N]
-//               [--rate-drop-after N] [--busy-poll]
+//               [--rate-drop-after N] [--max-order-qty N] [--max-notional P]
+//               [--max-open-orders N] [--busy-poll]
 //   lob_gateway --hash-token < token.txt
 //
 //   --md 239.1.1.1:30001   publish market data to a multicast group
@@ -21,12 +22,17 @@
 //   --burst N              requests allowed in a burst (default: N of --rate)
 //   --rate-drop-after N    drop a session after N over-limit requests in a
 //                          row (default 100, 0 = never)
+//   --max-order-qty N      pre-trade risk defaults for every user (users file
+//   --max-notional P       entries may override them): largest order, largest
+//   --max-open-orders N    price × quantity (e.g. 250000.00), most resting
+//                          orders per user (per session without --users)
 //   --hash-token           read a token from stdin and print the SHA-256 the
 //                          users file expects (stdin keeps it out of shell
 //                          history and the process list)
 //
 // Stops cleanly on SIGINT/SIGTERM.
 
+#include "lob/MessageParser.h"
 #include "lob/Sha256.h"
 #include "lob/net/Gateway.h"
 #include "lob/net/Protocol.h"
@@ -78,6 +84,14 @@ bool parseArgs(int argc, char** argv, lob::net::GatewayConfig& c) {
             c.msg_burst = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         } else if (a == "--rate-drop-after" && (v = next())) {
             c.rate_drop_after = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (a == "--max-order-qty" && (v = next())) {
+            c.risk_limits.max_order_qty = std::strtoull(v, nullptr, 10);
+        } else if (a == "--max-notional" && (v = next())) {
+            const auto p = lob::MessageParser::parsePrice(v);
+            if (!p) return false;
+            c.risk_limits.max_notional = *p;
+        } else if (a == "--max-open-orders" && (v = next())) {
+            c.risk_limits.max_open_orders = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         } else {
             return false;
         }
@@ -109,7 +123,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s [--bind ADDR] [--port N] [--md HOST:PORT] [--md-ttl N]"
                      " [--journal PATH] [--instruments PATH] [--users PATH] [--logon-timeout MS]"
-                     " [--rate N] [--burst N] [--rate-drop-after N] [--busy-poll]\n       %s --hash-token < token.txt\n",
+                     " [--rate N] [--burst N] [--rate-drop-after N] [--max-order-qty N]"
+                     " [--max-notional P] [--max-open-orders N] [--busy-poll]\n       %s --hash-token < token.txt\n",
                      argv[0], argv[0]);
         return 1;
     }

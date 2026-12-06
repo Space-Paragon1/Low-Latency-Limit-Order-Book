@@ -86,8 +86,11 @@ enum class RejectReason : std::uint8_t {
     // Gateway only (never produced by the engine):
     NOT_AUTHORIZED,         // the request needs a role the session's user does not have
     RATE_LIMITED,           // the session is over its request rate
+    RISK_QTY_LIMIT,         // order quantity above the user's max_qty
+    RISK_NOTIONAL_LIMIT,    // price × quantity above the user's max_notional
+    RISK_OPEN_ORDERS_LIMIT, // the user already has max_open resting orders
 };
-inline constexpr std::size_t kRejectReasonCount = 16;
+inline constexpr std::size_t kRejectReasonCount = 19;
 
 enum class TradingStatus : std::uint8_t { TRADING, HALTED };
 enum class HaltReason : std::uint8_t {
@@ -178,6 +181,9 @@ constexpr std::string_view toString(RejectReason r) noexcept {
         case RejectReason::MARKET_HALTED:            return "MARKET_HALTED";
         case RejectReason::NOT_AUTHORIZED:           return "NOT_AUTHORIZED";
         case RejectReason::RATE_LIMITED:             return "RATE_LIMITED";
+        case RejectReason::RISK_QTY_LIMIT:           return "RISK_QTY_LIMIT";
+        case RejectReason::RISK_NOTIONAL_LIMIT:      return "RISK_NOTIONAL_LIMIT";
+        case RejectReason::RISK_OPEN_ORDERS_LIMIT:   return "RISK_OPEN_ORDERS_LIMIT";
     }
     return "?";
 }

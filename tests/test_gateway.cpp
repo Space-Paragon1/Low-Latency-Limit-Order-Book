@@ -715,3 +715,125 @@ TEST(gateway_rate_limit_drop_counts_only_consecutive_over_limit_requests) {
     h.stop();
     ASSERT_EQ(h.gw->stats().rate_limit_drops, 0u);
 }
+
+// ─── Pre-trade risk ───────────────────────────────────────────────────────────
+
+TEST(gateway_risk_limits_come_from_the_users_file_and_span_sessions) {
+    UsersFile users;
+    {
+        std::ofstream out(users.path, std::ios::app);
+        out << "risky," << Sha256::toHex(Sha256::hash("risky-token"))
+            << ",202,trader,max_qty=100,max_notional=10000.00,max_open=2\n";
+    }
+    GatewayConfig cfg = withUsers(users);
+    cfg.risk_limits.max_order_qty = 5;   // the default, overridden for this user
+    Harness h(cfg);
+    auto    a = h.connect();
+    auto    b = h.connect();
+    logon(a, "risky", "risky-token");
+    logon(b, "risky", "risky-token");
+
+    a.send(limit(1, Side::BUY, 9000, 101));
+    ASSERT_TRUE(expect<Rejected>(a).reason == RejectReason::RISK_QTY_LIMIT);
+    a.send(limit(2, Side::BUY, 10001, 100));   // 10,000.01 > 10,000.00
+    ASSERT_TRUE(expect<Rejected>(a).reason == RejectReason::RISK_NOTIONAL_LIMIT);
+    a.send(limit(3, Side::BUY, 10000, 100));   // exactly at the limit
+    expect<Accepted>(a);
+    b.send(limit(1, Side::BUY, 9000, 10));
+    expect<Accepted>(b);
+    b.send(limit(2, Side::BUY, 9000, 10));     // a third resting order across the two sessions
+    ASSERT_TRUE(expect<Rejected>(b).reason == RejectReason::RISK_OPEN_ORDERS_LIMIT);
+    b.send(limit(3, Side::BUY, 9000, 10, TimeInForce::IOC));   // cannot rest: allowed
+    expect<Accepted>(b);
+    ASSERT_EQ(expect<Cancelled>(b).qty, 10u);
+    a.send(Replace{3, 4, 10000, 101});         // limits apply to the new terms
+    ASSERT_TRUE(expect<CancelRejected>(a).reason == RejectReason::RISK_QTY_LIMIT);
+    a.send(Cancel{3});
+    expect<Cancelled>(a);
+    b.send(limit(4, Side::BUY, 9000, 10));     // a slot is free again
+    expect<Accepted>(b);
+
+    auto alice = h.connect();                  // no limits of her own: the defaults
+    logon(alice, "alice", "alice-token");
+    alice.send(limit(1, Side::BUY, 9000, 6));
+    ASSERT_TRUE(expect<Rejected>(alice).reason == RejectReason::RISK_QTY_LIMIT);
+    h.stop();
+    ASSERT_EQ(h.gw->stats().risk_rejects, 5u);
+}
+
+TEST(gateway_risk_values_market_orders_at_the_worst_price_they_can_reach) {
+    GatewayConfig cfg;
+    cfg.risk_limits.max_notional = 100000;   // 1,000.00
+    Harness h(cfg);
+    auto    maker = h.connect();
+    auto    taker = h.connect();
+    maker.send(limit(1, Side::SELL, 10000, 5));   // 100.00 x 5
+    expect<Accepted>(maker);
+    maker.send(limit(2, Side::SELL, 12000, 5));   // 120.00 x 5
+    expect<Accepted>(maker);
+    maker.send(limit(3, Side::BUY, 9000, 5));     //  90.00 x 5
+    expect<Accepted>(maker);
+    // Buying 9 reaches 120.00: 9 x 120.00 = 1,080.00 is over the limit even
+    // though the fills would cost 1,000.00.
+    taker.send(market(1, Side::BUY, 9));
+    ASSERT_TRUE(expect<Rejected>(taker).reason == RejectReason::RISK_NOTIONAL_LIMIT);
+    taker.send(market(2, Side::BUY, 8));          // 8 x 120.00 = 960.00
+    expect<Accepted>(taker);
+    ASSERT_EQ(expect<Executed>(taker).qty, 5u);
+    ASSERT_EQ(expect<Executed>(taker).qty, 3u);
+    // Sells fill at or below the best bid: 12 x 90.00 = 1,080.00.
+    taker.send(market(3, Side::SELL, 12));
+    ASSERT_TRUE(expect<Rejected>(taker).reason == RejectReason::RISK_NOTIONAL_LIMIT);
+    taker.send(market(4, Side::SELL, 11));        // 990.00: 5 fill, the rest is cancelled
+    expect<Accepted>(taker);
+    ASSERT_EQ(expect<Executed>(taker).qty, 5u);
+    ASSERT_EQ(expect<Cancelled>(taker).qty, 6u);
+}
+
+TEST(gateway_risk_open_order_count_follows_fills_and_replaces) {
+    GatewayConfig cfg;
+    cfg.risk_limits.max_open_orders = 1;   // per session without a users file
+    Harness h(cfg);
+    auto    maker = h.connect();
+    auto    taker = h.connect();
+    maker.send(limit(1, Side::SELL, 10000, 5));
+    expect<Accepted>(maker);
+    maker.send(limit(2, Side::SELL, 10100, 5));
+    ASSERT_TRUE(expect<Rejected>(maker).reason == RejectReason::RISK_OPEN_ORDERS_LIMIT);
+    taker.send(limit(1, Side::BUY, 10000, 5));     // fills the resting order
+    expect<Accepted>(taker);
+    expect<Executed>(taker);
+    ASSERT_EQ(expect<Executed>(maker).leaves_qty, 0u);
+    maker.send(limit(3, Side::SELL, 10100, 5));    // the filled order freed its slot
+    expect<Accepted>(maker);
+    maker.send(Replace{3, 4, 10200, 5});           // a replace keeps the count
+    expect<Replaced>(maker);
+    maker.send(limit(5, Side::SELL, 10300, 5));
+    ASSERT_TRUE(expect<Rejected>(maker).reason == RejectReason::RISK_OPEN_ORDERS_LIMIT);
+}
+
+TEST(gateway_risk_disconnect_frees_the_users_open_order_slots) {
+    UsersFile users;
+    {
+        std::ofstream out(users.path, std::ios::app);
+        out << "desk," << Sha256::toHex(Sha256::hash("desk-token")) << ",303,trader,max_open=2\n";
+    }
+    Harness h(withUsers(users));
+    auto    b = h.connect();
+    logon(b, "desk", "desk-token");
+    {
+        auto a = h.connect();
+        logon(a, "desk", "desk-token");
+        a.send(limit(1, Side::BUY, 9000, 1));
+        expect<Accepted>(a);
+        a.send(limit(2, Side::BUY, 9000, 1));
+        expect<Accepted>(a);
+        b.send(limit(1, Side::BUY, 9000, 1));
+        ASSERT_TRUE(expect<Rejected>(b).reason == RejectReason::RISK_OPEN_ORDERS_LIMIT);
+    }   // a disconnects: its orders are cancelled
+    for (int i = 0; i < 300 && h.gw->sessionCount() > 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    b.send(limit(2, Side::BUY, 9000, 1));
+    expect<Accepted>(b);
+    b.send(limit(3, Side::BUY, 9000, 1));
+    expect<Accepted>(b);
+}

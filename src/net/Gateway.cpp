@@ -38,6 +38,12 @@ Timestamp wallClockNs() noexcept {
 }  // namespace
 
 struct Gateway::Impl {
+    // Who risk limits apply to: a user (shared by all of the user's
+    // sessions) or, without a users file, a single session.
+    struct Account {
+        RiskLimits    limits;
+        std::uint32_t open{0};   // resting orders (and, briefly, the order being entered)
+    };
     struct Session {
         std::uint32_t                                id{0};
         OwnerId                                      owner{0};
@@ -46,6 +52,8 @@ struct Gateway::Impl {
         std::chrono::steady_clock::time_point        opened;
         TokenBucket                                  bucket;
         std::uint32_t                                over_limit{0};   // over-limit requests in a row
+        Account                                      own;             // without a users file
+        Account*                                     account{&own};
         Fd                                           fd;
         std::vector<unsigned char>                   in;
         std::vector<unsigned char>                   out;
@@ -72,6 +80,7 @@ struct Gateway::Impl {
     std::unique_ptr<UserDirectory> users;   // null: no authentication (development mode)
 
     std::unordered_map<std::uint32_t, std::unique_ptr<Session>> sessions;
+    std::unordered_map<std::string, Account>                     accounts;   // by username
     std::unordered_map<OrderId, OrderRef>                        orders;
     std::vector<pollfd>                                          pfds;
     std::vector<Session*>                                        polled;
@@ -258,10 +267,20 @@ struct Gateway::Impl {
 
     // ── Execution routing ───────────────────────────────────────────────────
 
+    // Starts routing reports for a new live order of session `s`.
+    void track(Session& s, OrderId id, std::uint64_t cl_ord_id, Qty qty, const Symbol& symbol) {
+        orders[id]         = OrderRef{s.id, cl_ord_id, qty, symbol};
+        s.live[cl_ord_id]  = id;
+        ++s.account->open;
+    }
+
     void forget(OrderId id) {
         const auto it = orders.find(id);
         if (it == orders.end()) return;
-        if (Session* s = sessionOf(it->second.session)) s->live.erase(it->second.cl_ord_id);
+        if (Session* s = sessionOf(it->second.session)) {
+            s->live.erase(it->second.cl_ord_id);
+            --s->account->open;
+        }
         orders.erase(it);
     }
 
@@ -336,8 +355,31 @@ struct Gateway::Impl {
         s.logged_on = true;
         s.owner     = u->participant;   // from the users file, never from the client
         s.role      = u->role;
+        const auto [acct, fresh] = accounts.try_emplace(u->name);
+        if (fresh) acct->second.limits = u->risk.over(config.risk_limits);
+        s.account = &acct->second;
         ++stats.logons;
         send(s, LogonAck{s.id, s.owner});
+    }
+
+    // The highest price a market order could trade at, so that qty times it
+    // bounds the order's notional (0: nothing to trade against).  A sell
+    // fills at or below the best bid.  A buy walks up the asks; iceberg
+    // reserve only sits at visible levels, so it cannot go past the level
+    // where the visible quantity covers it (or the last level).
+    [[nodiscard]] Price marketPriceBound(const Symbol& sym, Side side, Qty qty) const {
+        const OrderBook* book = engine.getBook(sym);
+        if (book == nullptr) return 0;
+        if (side == Side::SELL) return book->bestBidPrice();
+        for (std::size_t n = 16;; n *= 4) {
+            const std::vector<DepthLevel> asks = book->depth(Side::SELL, n);
+            Qty seen = 0;
+            for (const DepthLevel& l : asks) {
+                seen += l.qty;
+                if (seen >= qty) return l.price;
+            }
+            if (asks.size() < n) return asks.empty() ? 0 : asks.back().price;
+        }
     }
 
     [[nodiscard]] TradingStatus statusOf(const Symbol& sym) const noexcept {
@@ -389,6 +431,14 @@ struct Gateway::Impl {
             send(s, Rejected{m.cl_ord_id, RejectReason::DUPLICATE_ORDER_ID});
             return;
         }
+        const bool  rests = m.ord_type == OrdType::LIMIT && m.tif != TimeInForce::IOC && m.tif != TimeInForce::FOK;
+        const Price bound = m.ord_type == OrdType::MARKET ? marketPriceBound(m.symbol, m.side, m.qty) : m.price;
+        if (const RejectReason why = checkOrder(s.account->limits, bound, m.qty, rests, s.account->open);
+            why != RejectReason::NONE) {
+            ++stats.risk_rejects;
+            send(s, Rejected{m.cl_ord_id, why});
+            return;
+        }
         const OrderId id = next_order_id++;
         OrderEvent    ev = m.ord_type == OrdType::MARKET
                                ? OrderEvent::market(wallClockNs(), m.symbol, id, m.side, m.qty, m.tif)
@@ -404,8 +454,7 @@ struct Gateway::Impl {
             return;
         }
         send(s, Accepted{m.cl_ord_id, id, m.qty, ev.timestamp});
-        orders[id]           = OrderRef{s.id, m.cl_ord_id, m.qty, m.symbol};
-        s.live[m.cl_ord_id]  = id;
+        track(s, id, m.cl_ord_id, m.qty, m.symbol);
         routeTrades(r);
         finishAggressor(id, r);
     }
@@ -442,6 +491,14 @@ struct Gateway::Impl {
             send(s, CancelRejected{m.orig_cl_ord_id, RejectReason::DUPLICATE_ORDER_ID});
             return;
         }
+        // Quantity and notional limits apply to the new terms; the order count
+        // does not change.
+        if (const RejectReason why = checkOrder(s.account->limits, m.price, m.qty, false, 0);
+            why != RejectReason::NONE) {
+            ++stats.risk_rejects;
+            send(s, CancelRejected{m.orig_cl_ord_id, why});
+            return;
+        }
         const OrderId  old_id = it->second;
         const OrderRef ref    = orders.at(old_id);
         const OrderId  new_id = next_order_id++;
@@ -453,8 +510,7 @@ struct Gateway::Impl {
         }
         forget(old_id);
         send(s, Replaced{m.orig_cl_ord_id, m.new_cl_ord_id, new_id, m.qty});
-        orders[new_id]          = OrderRef{s.id, m.new_cl_ord_id, m.qty, ref.symbol};
-        s.live[m.new_cl_ord_id] = new_id;
+        track(s, new_id, m.new_cl_ord_id, m.qty, ref.symbol);
         routeTrades(r);
         finishAggressor(new_id, r);
     }
@@ -537,6 +593,7 @@ struct Gateway::Impl {
             apply(OrderEvent::cancel(wallClockNs(), it->second.symbol, id));
             orders.erase(it);
         }
+        s.account->open -= static_cast<std::uint32_t>(s.live.size());
         s.live.clear();
         flushMd();
         ++stats.sessions_closed;
@@ -557,6 +614,7 @@ struct Gateway::Impl {
             s->id     = next_session++;
             s->owner  = s->id;
             s->opened = std::chrono::steady_clock::now();
+            s->own.limits = config.risk_limits;
             if (config.max_msgs_per_sec != 0)
                 s->bucket = TokenBucket(config.max_msgs_per_sec,
                                         config.msg_burst != 0 ? config.msg_burst : config.max_msgs_per_sec,

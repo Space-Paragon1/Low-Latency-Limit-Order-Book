@@ -106,6 +106,29 @@ TEST(users_file_reports_bad_lines) {
     ASSERT_TRUE(parsed.errors[9].message.find("duplicate") != std::string::npos);
 }
 
+TEST(users_file_parses_risk_limits) {
+    const auto parsed = UserDirectory::parse(
+        usersLine("alice", "t", "101,trader, max_qty=500 ,max_notional=250000.50,MAX_OPEN=20") +
+        usersLine("bob", "t", "102,trader,max_open=0") + usersLine("carol", "t", "103,trader"));
+    ASSERT_TRUE(parsed.errors.empty());
+    const RiskOverrides& a = parsed.users[0].risk;
+    ASSERT_EQ(*a.max_order_qty, 500u);
+    ASSERT_EQ(*a.max_notional, 25000050);   // in price ticks
+    ASSERT_EQ(*a.max_open_orders, 20u);
+    ASSERT_EQ(*parsed.users[1].risk.max_open_orders, 0u);   // explicitly unlimited
+    ASSERT_FALSE(parsed.users[1].risk.max_order_qty.has_value());
+    ASSERT_FALSE(parsed.users[2].risk.max_notional.has_value());
+
+    const auto bad = UserDirectory::parse(usersLine("a", "t", "1,trader,max_qty=-1") +
+                                          usersLine("b", "t", "1,trader,max_notional=1.234") +
+                                          usersLine("c", "t", "1,trader,max_open=4294967296") +
+                                          usersLine("d", "t", "1,trader,max_orders=5") +
+                                          usersLine("e", "t", "1,trader,max_qty"));
+    ASSERT_EQ(bad.users.size(), 0u);
+    ASSERT_EQ(bad.errors.size(), 5u);
+    ASSERT_TRUE(bad.errors[3].message.find("unknown limit") != std::string::npos);
+}
+
 TEST(users_file_load_errors_name_the_file_and_line) {
     const auto path = (std::filesystem::temp_directory_path() / "lob_users_test.csv").string();
     auto load_error = [&](const std::string& text) {
@@ -159,11 +182,11 @@ TEST(user_directory_rejects_invalid_users) {
         }
         return false;
     };
-    const User ok{"alice", Sha256::hash("t"), 1, Role::TRADER};
+    const User ok{"alice", Sha256::hash("t"), 1, Role::TRADER, {}};
     ASSERT_FALSE(throws({ok}));
     ASSERT_TRUE(throws({ok, ok}));
-    ASSERT_TRUE(throws({User{"", Sha256::hash("t"), 1, Role::TRADER}}));
-    ASSERT_TRUE(throws({User{"bob", Sha256::hash("t"), 0, Role::TRADER}}));
+    ASSERT_TRUE(throws({User{"", Sha256::hash("t"), 1, Role::TRADER, {}}}));
+    ASSERT_TRUE(throws({User{"bob", Sha256::hash("t"), 0, Role::TRADER, {}}}));
 }
 
 // ─── Credentials on the wire ──────────────────────────────────────────────────
