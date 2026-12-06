@@ -12,8 +12,7 @@
 namespace lob::net {
 
 // One decoded gateway → client message.
-using Report = std::variant<LogonAck, LogonRejected, Accepted, Rejected, Executed, Cancelled, Replaced,
-                            CancelRejected, AdminAck>;
+using Report = ServerMessage;
 
 // Blocking order-entry client (tests, tools, the RTT benchmark).
 class OrderEntryClient {
@@ -47,8 +46,6 @@ private:
     Fd                         fd_;
     std::vector<unsigned char> in_;
 };
-
-using MdMessage = std::variant<MdTrade, MdTob, MdStatus>;
 
 // UDP market data subscriber with gap detection.
 class MarketDataReceiver {

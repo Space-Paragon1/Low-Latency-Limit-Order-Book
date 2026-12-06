@@ -59,3 +59,35 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
+
+  fuzz:
+    name: Linux / Clang / libFuzzer (protocol decoders)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
+          -DLOB_BUILD_FUZZERS=ON -DLOB_BUILD_TESTS=OFF -DLOB_BUILD_BENCHMARKS=OFF -DLOB_BUILD_APPS=OFF
+          -DLOB_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --target lob_protocol_fuzzer --parallel
+
+      # Seeds come from the committed corpus; new inputs go to a scratch
+      # directory so the run never edits the checkout.
+      - name: Fuzz for two minutes
+        run: |
+          mkdir -p corpus crashes
+          ./build/lob_protocol_fuzzer corpus fuzz/corpus/protocol \
+            -max_total_time=120 -max_len=4096 -timeout=10 \
+            -artifact_prefix=crashes/ -print_final_stats=1
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protocol-fuzz-crashes
+          path: crashes/
+          if-no-files-found: ignore

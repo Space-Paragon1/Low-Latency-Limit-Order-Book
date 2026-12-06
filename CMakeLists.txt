@@ -15,6 +15,7 @@ option(LOB_ENABLE_TSAN           "Instrument with ThreadSanitizer"            OF
 option(LOB_ENABLE_LTO            "Enable link-time optimisation"              OFF)
 option(LOB_ENABLE_NATIVE         "Tune for the build machine (-march=native)" OFF)
 option(LOB_WARNINGS_AS_ERRORS    "Treat compiler warnings as errors"          OFF)
+option(LOB_BUILD_FUZZERS         "Build libFuzzer targets (needs Clang)"      OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -130,6 +131,19 @@ if(LOB_BUILD_BENCHMARKS)
     endif()
 endif()
 
+# ─── Fuzzers ─────────────────────────────────────────────────────────────────
+# libFuzzer targets, instrumented with ASan + UBSan.  See fuzz/protocol_fuzzer.cpp.
+if(LOB_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "LOB_BUILD_FUZZERS needs Clang (libFuzzer)")
+    endif()
+    add_executable(lob_protocol_fuzzer fuzz/protocol_fuzzer.cpp)
+    target_link_libraries(lob_protocol_fuzzer PRIVATE lob_core)
+    target_compile_options(lob_protocol_fuzzer PRIVATE
+        -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(lob_protocol_fuzzer PRIVATE -fsanitize=fuzzer,address,undefined)
+endif()
+
 # ─── Tests ───────────────────────────────────────────────────────────────────
 if(LOB_BUILD_TESTS)
     enable_testing()
@@ -147,7 +161,10 @@ if(LOB_BUILD_TESTS)
         tests/test_fuzz.cpp
         tests/test_auth.cpp
         tests/test_session_controls.cpp
+        tests/test_protocol_fuzz.cpp
     )
+    target_compile_definitions(lob_tests PRIVATE
+        LOB_FUZZ_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus")
     if(LOB_HAS_NET)
         target_sources(lob_tests PRIVATE tests/test_gateway.cpp)
         target_link_libraries(lob_tests PRIVATE lob_net)   # brings lob_core

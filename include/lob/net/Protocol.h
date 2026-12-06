@@ -31,9 +31,14 @@
 // unique among the session's live orders.
 //
 // Market data: each datagram is a 16-byte packet header
-//   u64 sequence number of the first message | u16 message count | 6 reserved
-// followed by MdTrade / MdTob / MdStatus messages.  Sequence numbers are contiguous
-// across packets, so receivers detect loss.
+//   u64 sequence number of the first message | u16 message count | 6 reserved (0)
+// followed by exactly `count` MdTrade / MdTob / MdStatus messages.  Sequence
+// numbers are contiguous across packets, so receivers detect loss.
+//
+// Decoding is strict: every reserved byte must be zero, enums must hold a
+// defined value, and text fields must be zero-padded printable ASCII, so a
+// message that decodes re-encodes to exactly the same bytes (the protocol
+// fuzz tests check this).
 //
 // Each message type lists its fields once (fields()); encode and decode are
 // generated from that list, so they cannot drift apart.
@@ -48,6 +53,9 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace lob::net {
 
@@ -455,6 +463,82 @@ inline Frame peekFrame(const unsigned char* p, std::size_t avail, MsgType& type,
     type = static_cast<MsgType>(p[2]);
     if (messageSize(type) == 0 || messageSize(type) != size || p[3] != 0) return Frame::BAD;
     return avail >= size ? Frame::OK : Frame::INCOMPLETE;
+}
+
+// ── Stream decoding ───────────────────────────────────────────────────────────
+
+using ClientMessage = std::variant<Logon, NewOrder, Cancel, Replace, Admin>;
+using ServerMessage = std::variant<LogonAck, LogonRejected, Accepted, Rejected, Executed, Cancelled, Replaced,
+                                   CancelRejected, AdminAck>;
+using MdMessage     = std::variant<MdTrade, MdTob, MdStatus>;
+
+namespace detail {
+
+template <class M, class Variant>
+bool decodeAs(const unsigned char* p, std::size_t size, Variant& out) {
+    M m;
+    if (!decode(p, size, m)) return false;
+    out = m;
+    return true;
+}
+
+// Decodes the message at the front of a stream if its type is one of
+// Variant's alternatives.
+template <class Variant, std::size_t... I>
+Frame decodeOneOf(const unsigned char* p, std::size_t avail, Variant& out, std::size_t& size,
+                  std::index_sequence<I...>) {
+    MsgType     type{};
+    const Frame f = peekFrame(p, avail, type, size);
+    if (f != Frame::OK) return f;
+    bool ok = false;
+    // Exactly one alternative has this type, if any does.
+    ((type == std::variant_alternative_t<I, Variant>::kType &&
+      (ok = decodeAs<std::variant_alternative_t<I, Variant>>(p, size, out))) || ...);
+    return ok ? Frame::OK : Frame::BAD;
+}
+
+}  // namespace detail
+
+// Decode the message at the front of a byte stream.  OK: `out` holds it and
+// `size` is its length.  INCOMPLETE: more bytes are needed.  BAD: the stream
+// is corrupt (unknown type, a type for the other direction, a length that
+// does not match the type, or an invalid field) and must be dropped.
+inline Frame decodeClientMessage(const unsigned char* p, std::size_t avail, ClientMessage& out, std::size_t& size) {
+    return detail::decodeOneOf(p, avail, out, size, std::make_index_sequence<std::variant_size_v<ClientMessage>>{});
+}
+inline Frame decodeServerMessage(const unsigned char* p, std::size_t avail, ServerMessage& out, std::size_t& size) {
+    return detail::decodeOneOf(p, avail, out, size, std::make_index_sequence<std::variant_size_v<ServerMessage>>{});
+}
+inline Frame decodeMdMessage(const unsigned char* p, std::size_t avail, MdMessage& out, std::size_t& size) {
+    return detail::decodeOneOf(p, avail, out, size, std::make_index_sequence<std::variant_size_v<MdMessage>>{});
+}
+
+// Decodes a whole market data datagram: the packet header, then exactly
+// `count` messages filling the rest.  Appends the messages to `out` and
+// returns true, or returns false (leaving `out` as it was) if malformed.
+inline bool decodeMdPacket(const unsigned char* p, std::size_t size, std::uint64_t& seq, std::vector<MdMessage>& out) {
+    if (size < kMdPacketHeader) return false;
+    for (std::size_t i = 10; i < kMdPacketHeader; ++i)
+        if (p[i] != 0) return false;
+    const auto  count = lob::detail::loadLE<std::uint16_t>(p + 8);
+    const auto  first = out.size();
+    std::size_t off   = kMdPacketHeader;
+    for (std::uint16_t i = 0; i < count; ++i) {
+        MdMessage   m;
+        std::size_t n = 0;
+        if (decodeMdMessage(p + off, size - off, m, n) != Frame::OK) {
+            out.resize(first);
+            return false;
+        }
+        out.push_back(m);
+        off += n;
+    }
+    if (off != size) {
+        out.resize(first);
+        return false;
+    }
+    seq = lob::detail::loadLE<std::uint64_t>(p);
+    return true;
 }
 
 }  // namespace lob::net

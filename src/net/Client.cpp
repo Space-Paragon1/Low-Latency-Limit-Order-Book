@@ -20,13 +20,6 @@ bool waitReadable(int fd, int timeout_ms) {
     }
 }
 
-template <class M>
-bool decodeInto(const unsigned char* p, std::size_t n, Report& out) {
-    M m;
-    if (!decode(p, n, m)) return false;
-    out = m;
-    return true;
-}
 
 }  // namespace
 
@@ -44,25 +37,10 @@ void OrderEntryClient::sendRaw(const unsigned char* data, std::size_t size) {
 
 bool OrderEntryClient::receive(Report& out, int timeout_ms) {
     for (;;) {
-        MsgType     type{};
         std::size_t size = 0;
-        const Frame f    = peekFrame(in_.data(), in_.size(), type, size);
-        if (f == Frame::BAD) throw std::runtime_error("order entry: malformed message from gateway");
+        const Frame f    = decodeServerMessage(in_.data(), in_.size(), out, size);
+        if (f == Frame::BAD) throw std::runtime_error("order entry: malformed or unexpected message from gateway");
         if (f == Frame::OK) {
-            bool ok = false;
-            switch (type) {
-                case MsgType::LOGON_ACK:       ok = decodeInto<LogonAck>(in_.data(), size, out); break;
-                case MsgType::LOGON_REJECTED:  ok = decodeInto<LogonRejected>(in_.data(), size, out); break;
-                case MsgType::ADMIN_ACK:       ok = decodeInto<AdminAck>(in_.data(), size, out); break;
-                case MsgType::ACCEPTED:        ok = decodeInto<Accepted>(in_.data(), size, out); break;
-                case MsgType::REJECTED:        ok = decodeInto<Rejected>(in_.data(), size, out); break;
-                case MsgType::EXECUTED:        ok = decodeInto<Executed>(in_.data(), size, out); break;
-                case MsgType::CANCELLED:       ok = decodeInto<Cancelled>(in_.data(), size, out); break;
-                case MsgType::REPLACED:        ok = decodeInto<Replaced>(in_.data(), size, out); break;
-                case MsgType::CANCEL_REJECTED: ok = decodeInto<CancelRejected>(in_.data(), size, out); break;
-                default: break;
-            }
-            if (!ok) throw std::runtime_error("order entry: unexpected message from gateway");
             in_.erase(in_.begin(), in_.begin() + static_cast<std::ptrdiff_t>(size));
             return true;
         }
@@ -101,38 +79,15 @@ bool MarketDataReceiver::receive(std::vector<MdMessage>& out, int timeout_ms) {
     unsigned char buf[kMaxDatagramSize + 64];
     const ssize_t n = ::recv(fd_.get(), buf, sizeof buf, 0);
     if (n < 0) throw std::system_error(errno, std::generic_category(), "recv(udp)");
-    const auto size = static_cast<std::size_t>(n);
-    if (size < kMdPacketHeader) throw std::runtime_error("market data: short packet");
-    const auto seq   = lob::detail::loadLE<std::uint64_t>(buf);
-    const auto count = lob::detail::loadLE<std::uint16_t>(buf + 8);
+    std::uint64_t seq   = 0;
+    const auto    first = out.size();
+    if (!decodeMdPacket(buf, static_cast<std::size_t>(n), seq, out))
+        throw std::runtime_error("market data: malformed packet");
+    const auto count = static_cast<std::uint64_t>(out.size() - first);
     if (seq > next_seq_) {
         ++gaps_;
         lost_ += seq - next_seq_;
     }
-    std::size_t off = kMdPacketHeader;
-    for (std::uint16_t i = 0; i < count; ++i) {
-        MsgType     type{};
-        std::size_t msg = 0;
-        if (peekFrame(buf + off, size - off, type, msg) != Frame::OK)
-            throw std::runtime_error("market data: malformed message");
-        if (type == MsgType::MD_TRADE) {
-            MdTrade t;
-            if (!decode(buf + off, msg, t)) throw std::runtime_error("market data: bad trade");
-            out.emplace_back(t);
-        } else if (type == MsgType::MD_TOB) {
-            MdTob q;
-            if (!decode(buf + off, msg, q)) throw std::runtime_error("market data: bad TOB");
-            out.emplace_back(q);
-        } else if (type == MsgType::MD_STATUS) {
-            MdStatus st;
-            if (!decode(buf + off, msg, st)) throw std::runtime_error("market data: bad status");
-            out.emplace_back(st);
-        } else {
-            throw std::runtime_error("market data: unexpected message type");
-        }
-        off += msg;
-    }
-    if (off != size) throw std::runtime_error("market data: trailing bytes");
     next_seq_ = std::max(next_seq_, seq + count);
     return true;
 }

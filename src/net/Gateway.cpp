@@ -515,49 +515,36 @@ struct Gateway::Impl {
         finishAggressor(new_id, r);
     }
 
-    template <class M, class H>
-    bool dispatch(Session& s, const unsigned char* p, std::size_t n, H handler) {
-        M m;
-        if (!decode(p, n, m)) return false;
-        (this->*handler)(s, m);
-        return true;
-    }
-
     // Processes every complete message in the session's input buffer.
     void processInput(Session& s) {
         std::size_t off = 0;
         while (!s.closing) {
-            MsgType     type{};
-            std::size_t size = 0;
-            const Frame f    = peekFrame(s.in.data() + off, s.in.size() - off, type, size);
+            ClientMessage msg;
+            std::size_t   size = 0;
+            const Frame   f    = decodeClientMessage(s.in.data() + off, s.in.size() - off, msg, size);
             if (f == Frame::INCOMPLETE) break;
-            bool ok = false;
-            if (f == Frame::OK) {
-                const unsigned char* p = s.in.data() + off;
-                ++stats.messages_in;
-                if (users && !s.logged_on && type != MsgType::LOGON) {
-                    refuseLogon(s, LogonRejectReason::NOT_LOGGED_IN);
-                    break;
-                }
-                switch (type) {
-                    case MsgType::LOGON:     ok = dispatch<Logon>(s, p, size, &Impl::onLogon); break;
-                    case MsgType::NEW_ORDER: ok = dispatch<NewOrder>(s, p, size, &Impl::onNewOrder); break;
-                    case MsgType::CANCEL:    ok = dispatch<Cancel>(s, p, size, &Impl::onCancel); break;
-                    case MsgType::REPLACE:   ok = dispatch<Replace>(s, p, size, &Impl::onReplace); break;
-                    case MsgType::ADMIN:     ok = dispatch<Admin>(s, p, size, &Impl::onAdmin); break;
-                    default:                 ok = false; break;   // server-to-client type
-                }
-            }
-            if (!ok) {   // corrupt stream or invalid field: drop the session
+            if (f == Frame::BAD) {   // corrupt stream or invalid field: drop the session
                 ++stats.protocol_errors;
                 s.closing = true;
                 break;
             }
+            ++stats.messages_in;
+            if (users && !s.logged_on && !std::holds_alternative<Logon>(msg)) {
+                refuseLogon(s, LogonRejectReason::NOT_LOGGED_IN);
+                break;
+            }
+            std::visit([&](const auto& m) { handle(s, m); }, msg);
             off += size;
         }
         s.in.erase(s.in.begin(), s.in.begin() + static_cast<std::ptrdiff_t>(off));
         flushMd();
     }
+
+    void handle(Session& s, const Logon& m) { onLogon(s, m); }
+    void handle(Session& s, const NewOrder& m) { onNewOrder(s, m); }
+    void handle(Session& s, const Cancel& m) { onCancel(s, m); }
+    void handle(Session& s, const Replace& m) { onReplace(s, m); }
+    void handle(Session& s, const Admin& m) { onAdmin(s, m); }
 
     void readSession(Session& s) {
         unsigned char buf[64 * 1024];

@@ -2,6 +2,8 @@
 
 #include "helpers.h"
 #include "lob/Sha256.h"
+
+#include "../fuzz/protocol_target.h"
 #include "lob/net/Client.h"
 #include "lob/net/Gateway.h"
 
@@ -10,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <thread>
 
 using namespace lob;
@@ -836,4 +839,37 @@ TEST(gateway_risk_disconnect_frees_the_users_open_order_slots) {
     expect<Accepted>(b);
     b.send(limit(3, Side::BUY, 9000, 1));
     expect<Accepted>(b);
+}
+
+// ─── Malformed input ──────────────────────────────────────────────────────────
+
+TEST(gateway_survives_random_malformed_streams) {
+    Harness         h;
+    std::mt19937_64 rng(77);
+    for (int i = 0; i < 60; ++i) {
+        auto       c     = h.connect();
+        const auto bytes = fuzz::randomStream(rng, true, 50);   // valid messages, half corrupted
+        try {
+            c.sendRaw(bytes.data(), bytes.size());
+        } catch (const std::runtime_error&) {
+            // the gateway may already have dropped the session
+        }
+    }   // each client disconnects here
+    for (int i = 0; i < 300 && h.gw->sessionCount() > 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(h.gw->sessionCount(), 0u);
+
+    auto a = h.connect();   // a well-behaved session is unaffected
+    auto b = h.connect();
+    a.send(limit(1, Side::SELL, 10000, 5));
+    expect<Accepted>(a);
+    b.send(limit(1, Side::BUY, 10000, 5));
+    expect<Accepted>(b);
+    ASSERT_EQ(expect<Executed>(b).qty, 5u);
+    h.stop();
+    ASSERT_GT(h.gw->stats().protocol_errors, 0u);
+    for (const BookState& book : h.gw->engine().exportState()) {
+        ASSERT_TRUE(book.orders.empty());   // the fuzz sessions' orders were cancelled on disconnect
+        ASSERT_VALID(*h.gw->engine().getBook(book.symbol));
+    }
 }
