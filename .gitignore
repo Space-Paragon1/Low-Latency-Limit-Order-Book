@@ -28,8 +28,8 @@ compile_commands.json
 *.suo
 .DS_Store
 
-# Claude Code local settings
-.claude/settings.local.json
+# Local tool settings
+.claude/
 
 # Python
 __pycache__/
