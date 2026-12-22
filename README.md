@@ -14,11 +14,17 @@ built around it:
 The engine processes **23–27 M events/s at about 40 ns per event** on one
 core, with no allocation on the hot path.
 
+**[Live demo: lob-exchange-demo.onrender.com](https://lob-exchange-demo.onrender.com)**.
+Trading bots make the market; the prices are simulated. It runs on a free
+host that sleeps when idle, so the first visit can take up to a minute.
+
+[![Recording of the live dashboard: price chart with bid/ask, trade tape and top of book for four symbols](docs/images/dashboard.gif)](https://lob-exchange-demo.onrender.com)
+
+Or run it yourself:
+
 ```
 docker compose up --build        # then open http://localhost:8080
 ```
-
-![The live dashboard: price chart with bid/ask, trade tape and top of book for four symbols](docs/images/dashboard.png)
 
 | Apple M2 | |
 |---|---|
