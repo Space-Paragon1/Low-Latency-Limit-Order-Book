@@ -12,20 +12,24 @@ Standard library only.
 
 import argparse
 import json
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 
 
+TLS = None  # an ssl.SSLContext, with --cafile
+
+
 def fetch(url, timeout=5.0):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    with urllib.request.urlopen(url, timeout=timeout, context=TLS) as r:
         return r.status, r.headers.get("Content-Type", ""), r.read()
 
 
 def first_event(url, timeout=5.0):
     """The name and data of the first Server-Sent Event at `url`."""
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    with urllib.request.urlopen(url, timeout=timeout, context=TLS) as r:
         name = None
         while True:
             line = r.readline().decode()
@@ -59,7 +63,11 @@ def main():
     ap.add_argument("symbols", nargs="+")
     ap.add_argument("--min-trades", type=int, default=5, help="per symbol (default 5)")
     ap.add_argument("--timeout", type=float, default=120)
+    ap.add_argument("--cafile", help="for https: trust this certificate authority only")
     args = ap.parse_args()
+    if args.cafile:
+        global TLS
+        TLS = ssl.create_default_context(cafile=args.cafile)
     base = args.url.rstrip("/")
     deadline = time.monotonic() + args.timeout
 

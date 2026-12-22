@@ -1,0 +1,58 @@
+# HTTPS in front of the dashboard.  Caddy gets and renews the certificate for
+# SITE_ADDRESS by itself and redirects http:// to https://.
+{
+	admin off
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+{$SITE_ADDRESS} {
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		# The page is one file with inline script and style, and talks only to
+		# its own origin.
+		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	}
+
+	# Every open page holds a stream, and each stream is a thread in the
+	# dashboard: cap them, separately from the requests below.
+	@events {
+		method GET
+		path /events
+	}
+	handle @events {
+		reverse_proxy dashboard:8080 {
+			flush_interval -1
+			header_down -Server
+			transport http {
+				max_conns_per_host 200
+			}
+		}
+	}
+
+	@pages {
+		method GET
+		path / /index.html /snapshot /healthz
+	}
+	handle @pages {
+		encode gzip
+		reverse_proxy dashboard:8080 {
+			header_down -Server
+			transport http {
+				max_conns_per_host 50
+			}
+		}
+	}
+
+	handle {
+		respond "not found" 404
+	}
+}

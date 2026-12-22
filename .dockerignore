@@ -10,3 +10,4 @@ tests
 data
 *.md
 python
+deploy

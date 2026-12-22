@@ -28,6 +28,10 @@ compile_commands.json
 *.suo
 .DS_Store
 
+# Secrets written by deploy/setup.sh
+deploy/.env*
+deploy/users.csv*
+
 # Local tool settings
 .claude/
 

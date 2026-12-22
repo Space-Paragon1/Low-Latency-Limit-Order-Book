@@ -1,0 +1,94 @@
+# The demo on a public server: the dashboard over HTTPS, and nothing else.
+#
+#     deploy/setup.sh lob.example.com
+#     docker compose -f deploy/compose.yml up --build --detach
+#
+# See deploy/README.md.  How this differs from the local docker-compose.yml:
+#
+#   * Only Caddy publishes ports (80 and 443).  It terminates TLS and proxies
+#     to the dashboard.
+#   * The gateway publishes no port and sits on an internal network that Caddy
+#     is not on.  Logons travel in clear text, so they must stay there.
+#   * The bots log on with random tokens from setup.sh, not the public ones in
+#     demo/users.csv, and there is no admin account.
+#
+# This file stands alone.  Do not combine it with the local one, which
+# publishes the gateway's port.
+name: lob-public
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 512
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  caddy:
+    <<: *service
+    image: caddy:2-alpine
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: 256m
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?run deploy/setup.sh first}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data             # certificates: keep across restarts
+      - caddy-config:/config
+    ports:
+      - "80:80"                      # certificate checks, and redirects to 443
+      - "443:443"
+    networks: [edge, web]
+    depends_on:
+      dashboard:
+        condition: service_healthy
+
+  dashboard:
+    <<: *service
+    build: ../python
+    mem_limit: 512m
+    command: ["python", "-m", "lobclient.dashboard",
+              "--md-bind", "0.0.0.0", "--md-port", "30001", "--http", "0.0.0.0:8080"]
+    networks: [web, trading]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  gateway:
+    <<: *service
+    build: ..
+    mem_limit: 512m
+    command: ["--bind", "0.0.0.0", "--port", "9000",
+              "--md", "dashboard:30001", "--users", "/etc/lob/users.csv"]
+    volumes:
+      - ./users.csv:/etc/lob/users.csv:ro
+    networks: [trading]
+    depends_on:
+      dashboard:
+        condition: service_healthy
+
+  bots:
+    <<: *service
+    build: ../python
+    mem_limit: 256m
+    command: ["python", "-m", "lobclient.bots", "--gateway", "gateway:9000",
+              "--maker", "maker:${MAKER_TOKEN:?run deploy/setup.sh first}",
+              "--taker", "taker:${TAKER_TOKEN:?run deploy/setup.sh first}"]
+    networks: [trading]
+    depends_on:
+      - gateway
+
+networks:
+  edge: {}                           # the only one with a route to the internet
+  web: {internal: true}              # caddy -> dashboard
+  trading: {internal: true}          # bots -> gateway -> dashboard
+
+volumes:
+  caddy-data:
+  caddy-config:

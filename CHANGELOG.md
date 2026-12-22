@@ -4,6 +4,14 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- A public deployment of the demo ([deploy/](deploy/README.md)): the
+  dashboard over HTTPS behind Caddy, with the gateway on a private network
+  and bot tokens generated on the server. CI checks both.
+
 ## [3.0.0] - 2026-12-05
 
 Version 3 turns the matching engine into a small exchange. It adds order

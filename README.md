@@ -69,7 +69,8 @@ with OrderEntryClient("127.0.0.1", 9000) as c:
 As `ops` / `demo-ops-token` you can halt a symbol (`c.halt("AAPL")`) and
 see it on the dashboard. The demo accounts are in
 [`demo/users.csv`](demo/users.csv); their tokens are public, so use them
-for the demo only.
+for the demo only. To put the demo on a public server, with only the
+dashboard exposed, see [`deploy/`](deploy/README.md).
 
 **Build from source.** You need CMake 3.21 or later and a C++17 compiler
 (GCC 9+, Clang 10+, Apple Clang 12+ or MSVC 2019+). There are no
