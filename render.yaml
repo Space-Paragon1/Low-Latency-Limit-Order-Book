@@ -1,0 +1,12 @@
+# Render Blueprint: the live demo on Render's free plan, as one container.
+# See deploy/README.md.
+services:
+  - type: web
+    name: lob-exchange-demo
+    runtime: docker
+    plan: free
+    branch: main
+    dockerfilePath: ./deploy/render/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: checksPass

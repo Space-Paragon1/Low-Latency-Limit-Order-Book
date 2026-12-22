@@ -11,6 +11,8 @@ follow [Semantic Versioning](https://semver.org/).
 - A public deployment of the demo ([deploy/](deploy/README.md)): the
   dashboard over HTTPS behind Caddy, with the gateway on a private network
   and bot tokens generated on the server. CI checks both.
+- The demo as a single container, with a Render Blueprint (`render.yaml`) to
+  host it for free.
 
 ## [3.0.0] - 2026-12-05
 

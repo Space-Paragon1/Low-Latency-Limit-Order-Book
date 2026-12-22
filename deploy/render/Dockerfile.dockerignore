@@ -1,0 +1,10 @@
+# Used instead of the root .dockerignore, which leaves out python/ and deploy/.
+*
+!CMakeLists.txt
+!cmake
+!include
+!src
+!apps
+!python/lobclient
+!deploy/render/start.py
+**/__pycache__
